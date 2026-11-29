@@ -101,8 +101,6 @@ export const BLOCKLIST = {
     // HaGeZi Multi ULTIMATE: Pro plus the most aggressive rules; it can break
     // apps and sites, so put what breaks in `allow`.
     'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/ultimate-onlydomains.txt',
-    // HaGeZi Threat Intelligence Feeds, medium: malware, phishing, scams.
-    'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif.medium-onlydomains.txt',
     // HaGeZi referral domains (affiliate and tracking links). The project advises
     // against blocking them: some search result links and unsubscribe links
     // go through them.
