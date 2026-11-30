@@ -139,6 +139,8 @@ export const BLOCKLIST = {
     '/^track(ers?|ing)?[0-9]*[_.-]/',
     '/^traff(ic)?[-.]/',
     'thodia.mservice.io',
+    'sense.mservice.io',
+    'am.mservice.io',
     'merchant.momocdn.net',
     'social.momocdn.net',
     'socialhub.mservice.com.vn',
