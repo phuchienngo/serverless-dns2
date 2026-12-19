@@ -33,8 +33,54 @@ export interface Waiting<T> {
 export class Flight<T> {
   private outcome: Outcome<T> | null = null;
   private watching = 0;
+  // Waiters retain this link even if the replacement has already left the
+  // pending map by the time their timers fire. Never link request promises.
+  private next?: Flight<T>;
 
-  constructor(work: Promise<T>) {
+  /** Join the first successful generation, electing one replacement at a time.
+   * The owner publishes the new Flight synchronously. Back off if a second
+   * owner also disappears. A failed retry ends the wait for this group.
+   */
+  async join(
+    ms: number,
+    replace: (previous: Flight<T>) => Promise<T>,
+    copy: (value: T) => T,
+    active?: () => Flight<T> | undefined
+  ): Promise<T> {
+    let current: Flight<T> = this;
+    for (;;) {
+      let value: T | typeof LATE;
+      try {
+        value = await this.waitFor(ms);
+      } catch (error) {
+        if (current !== this) throw error;
+        value = LATE; // One retry for an initial failure.
+      }
+      if (value !== LATE) return copy(value);
+      // A fresh client can start work after a failure but before this
+      // waiter's timer notices it. Join that work instead of replacing it.
+      const latest = active?.();
+      if (!current.next && latest && latest !== current) current.next = latest;
+      if (current.next) {
+        current = current.next;
+        ms = Math.min(ms * 2, 1000);
+        continue;
+      }
+      const own = replace(current);
+      const waiting = this.wait();
+      try {
+        return await Promise.race([
+          waiting.result.then(copy).catch(() => own),
+          own,
+        ]);
+      } finally {
+        waiting.leave();
+      }
+    }
+  }
+
+  constructor(work: Promise<T>, previous?: Flight<T>) {
+    if (previous) previous.next = this;
     work.then(
       value => void (this.outcome = {value}),
       error => void (this.outcome = {error})
@@ -60,7 +106,19 @@ export class Flight<T> {
     this.watching++;
     const result = new Promise<T>((resolve, reject) => {
       const look = () => {
-        const outcome = this.outcome;
+        let generation: Flight<T> = this;
+        let outcome = generation.outcome;
+        while (generation.next) {
+          generation = generation.next;
+          // Keep a successful older reply while its replacement is pending.
+          if (
+            !outcome ||
+            'error' in outcome ||
+            (generation.outcome && 'value' in generation.outcome)
+          ) {
+            outcome = generation.outcome;
+          }
+        }
         if (!outcome) {
           timer = setTimeout(look, POLL_MS);
           return;

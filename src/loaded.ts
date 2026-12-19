@@ -6,7 +6,7 @@
  */
 
 import {SHARED_WAIT_MS} from './config.js';
-import {Flight, LATE} from './wait.js';
+import {Flight} from './wait.js';
 
 export const RETRY_DELAY_MS = 60 * 1000;
 
@@ -34,7 +34,8 @@ export class Loaded<Arg, Value> {
    */
   private start(
     arg: Arg,
-    keepAlive?: (work: Promise<unknown>) => void
+    keepAlive?: (work: Promise<unknown>) => void,
+    previous?: Flight<Value | null>
   ): Promise<Value | null> {
     const loading: Promise<Value | null> = this.load(arg)
       .catch(() => null)
@@ -51,7 +52,7 @@ export class Loaded<Arg, Value> {
           this.flight = null;
         }
       });
-    const flight = new Flight(loading);
+    const flight = new Flight(loading, previous);
     this.flight = flight;
     keepAlive?.(loading);
     return loading;
@@ -75,31 +76,12 @@ export class Loaded<Arg, Value> {
     }
     const flight = this.flight;
     return flight
-      ? this.join(flight, arg, keepAlive)
+      ? flight.join(
+          SHARED_WAIT_MS,
+          previous => this.start(arg, keepAlive, previous),
+          value => value
+        )
       : this.start(arg, keepAlive);
-  }
-
-  /**
-   * Waits for a load that is under way, at most SHARED_WAIT_MS; after that
-   * loads again (this load becomes the one others join) and takes whichever
-   * ends first.
-   */
-  private async join(
-    flight: Flight<Value | null>,
-    arg: Arg,
-    keepAlive?: (work: Promise<unknown>) => void
-  ): Promise<Value | null> {
-    const loaded = await flight.waitFor(SHARED_WAIT_MS);
-    if (loaded !== LATE) {
-      return loaded;
-    }
-    const own = this.start(arg, keepAlive);
-    const waiting = flight.wait();
-    try {
-      return await Promise.race([waiting.result, own]);
-    } finally {
-      waiting.leave();
-    }
   }
 
   /** Forgets the value and any failure (for tests). */

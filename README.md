@@ -7,7 +7,7 @@
 
 Config: the only secret is the optional `COOKIE_SECRET` (see DNS Cookies below). The upstream DoH URL (`UPSTREAM`, optional `UPSTREAM_BACKUP`) and the other knobs are in `src/config.ts`.
 
-`src/worker.ts` hands each request to `route()` in `src/handlers.ts`, which sends `/dns-query` and `/resolve` to their handlers, `/apple` and `/cloudflare-ips.json` to `src/profile.ts`, and returns HTTP 404 for other paths. `bun run build-lists` writes the lists to `build/` for bundling into the Worker.
+Workers Static Assets serves `public/apple.html` at `/apple`. The Worker routes `/dns-query` and `/resolve` to their handlers and `/cloudflare-ips.json` to `src/profile.ts`. Unknown paths return HTTP 404. `bun run build-lists` writes the lists to `build/` for bundling into the Worker.
 
 Dev (with [Bun](https://bun.sh)): `bun install`, `bun run check` (tsc), `bun test` (the tests with a table of inputs and what each must give back are `test/inputs.test.ts`, `json-inputs.test.ts` and `upstream-failures.test.ts`), `bun run format` (Prettier, Google/gts style).
 
@@ -103,10 +103,12 @@ Blocked names get NXDOMAIN. The lists are part of the Worker bundle, so nothing 
 Run `bun run bench` after `bun run build-lists` to measure `route()` locally with the bundled blocklist. Each case warms up for 2,000 requests and reports p50, p95 and p99 over the next 10,000. Both the upstream and the Cache API are mocked, so the numbers exclude network latency. Use the same files in `build/` for comparisons. For startup profiling, run `bunx wrangler check startup --outfile /tmp/dns-startup.cpuprofile`. A short profile can have too few samples for a reliable duration.
 
 - An HTTPS query can share the ECH probe's A lookup with another request for the same host, name, subnet and DNSSEC flags. The probe uses fresh memory hits and in-flight lookups. When it starts a lookup itself, it saves the A answer in memory only.
-- Requests sharing an upstream query also share its cache write. A late Cache API hit cannot replace a newer answer in memory.
+- An HTTPS response can finish without waiting for the A probe when the ECH key is unavailable.
+- Concurrent misses in one isolate share the Cache API read and upstream lookup. After 50 ms, one waiter takes over a stalled lookup. Subsequent waiters back off and share that replacement. Only the current owner can initiate cache writes. Each client gets its own DNS ID, case and EDNS options.
 - Serve-stale: an expired answer (up to 6 h past its TTL) is returned at once with TTL 30 and renewed in the background.
-- The Cache API lookup and the upstream call run in parallel; the first answer wins and the upstream call always renews the cache.
-- Every upstream query (the ECS one and the one without) is hedged: it waits three times the recent average upstream latency, bounded to 15–50 ms. If the query is still pending,
+- The Cache API lookup and upstream call run in parallel. On DNS SERVFAIL, the Worker allows up to 15 ms for an outstanding cache hit.
+- For an explicit IPv4 ECS /0, the two identical queries race for the first NOERROR or NXDOMAIN reply. Otherwise the subnet answer has priority, and the fallback stops retrying once the subnet succeeds.
+- Ordinary upstream queries wait three times the recent average latency, bounded to 15–50 ms. If the query is still pending,
   it sends a second request to `UPSTREAM_BACKUP` if set, or to `UPSTREAM` again, usually on the same connection.
   A failed attempt triggers the retry immediately. The first valid answer wins.
 - These speed-ups cost the upstream extra queries (every cache miss in the isolate's memory asks it, a slow query is sent twice, and with ECS on every query is sent twice): see "Trade-offs" in `FEATURES.md`.

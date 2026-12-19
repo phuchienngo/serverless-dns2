@@ -8,6 +8,7 @@ import {
   LOCAL_CACHE_SIZE,
   MIN_CACHE_TTL,
   REFRESH_EARLY_MS,
+  SHARED_WAIT_MS,
   STALE_MAX_S,
   STALE_TTL,
 } from './config.js';
@@ -19,6 +20,7 @@ import {
   rcodeOf,
   readRecords,
 } from './wire.js';
+import {Flight, LATE} from './wait.js';
 import type {Question, Result} from './types.js';
 
 /** A cached response. `storedAt` is in milliseconds, `ttl` in seconds. */
@@ -62,6 +64,9 @@ class LruCache {
 }
 
 const localCache = new LruCache(LOCAL_CACHE_SIZE);
+// A completed miss is still useful to another request joining the same
+// upstream lookup. A new owner gets a new read, even for the same DNS key.
+const reads = new WeakMap<Flight<Result>, Flight<Entry | null>>();
 
 /** Empties the memory cache (for tests). */
 export function resetCache(): void {
@@ -168,17 +173,8 @@ export function lookupFreshLocal(
   };
 }
 
-/**
- * Looks an answer up in the Cache API (shared by the data center).
- */
-export async function lookupShared(
-  cache: Cache | undefined,
-  key: string,
-  q: Question
-): Promise<Hit | null> {
-  if (!cache) {
-    return null;
-  }
+/** Read the response stream in the owning request only. */
+async function readEntry(cache: Cache, key: string): Promise<Entry | null> {
   const hit = await cache.match(new Request(key));
   if (!hit) {
     return null;
@@ -191,6 +187,31 @@ export async function lookupShared(
   if (!(entry.storedAt > 0 && entry.ttl > 0)) {
     return null;
   }
+  return entry;
+}
+
+/** Share bytes and timestamps, never a Response or a client-specific packet. */
+export async function lookupShared(
+  cache: Cache | undefined,
+  key: string,
+  q: Question,
+  owner?: Flight<Result>,
+  keepAlive?: (promise: Promise<unknown>) => void
+): Promise<Hit | null> {
+  if (!cache) return null;
+  const active = owner && reads.get(owner);
+  let entry: Entry | null;
+  if (active) {
+    const value = await active.waitFor(SHARED_WAIT_MS);
+    if (value === LATE) return null;
+    entry = value;
+  } else {
+    const reading = readEntry(cache, key).catch(() => null);
+    if (owner) reads.set(owner, new Flight(reading));
+    keepAlive?.(reading);
+    entry = await reading;
+  }
+  if (!entry) return null;
   const result = serve(entry, q, Date.now());
   if (result) {
     // A Cache API read can finish after an upstream refresh. Timestamps

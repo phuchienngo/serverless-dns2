@@ -44,7 +44,20 @@ test('the Worker serves DNS over JSON and wire in workerd', async () => {
       if (origin) break;
     }
     clearTimeout(startup);
-    assert.ok(origin, 'Wrangler exited or timed out before reporting a local URL');
+    assert.ok(
+      origin,
+      'Wrangler exited or timed out before reporting a local URL'
+    );
+
+    const page = await fetch(origin + '/apple', {redirect: 'manual'});
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-type')!, /text\/html/);
+    assert.match(await page.text(), /mobileconfig/);
+    const ranges = await fetch(origin + '/cloudflare-ips.json');
+    assert.equal(ranges.status, 200);
+    assert.ok(Array.isArray(((await ranges.json()) as {v4: string[]}).v4));
+    const unknown = await fetch(origin + '/not-a-route');
+    assert.equal(unknown.status, 404);
 
     const json = await fetch(`${origin}/resolve?name=localhost&type=A`, {
       signal: AbortSignal.timeout(5000),
@@ -54,7 +67,9 @@ test('the Worker serves DNS over JSON and wire in workerd', async () => {
     assert.equal(result.Status, 0);
     assert.equal(result.Answer?.[0]?.data, '127.0.0.1');
 
-    const query = Buffer.from(makeQuery('localhost', T.A)).toString('base64url');
+    const query = Buffer.from(makeQuery('localhost', T.A)).toString(
+      'base64url'
+    );
     const wire = await fetch(`${origin}/dns-query?dns=${query}`, {
       signal: AbortSignal.timeout(5000),
     });

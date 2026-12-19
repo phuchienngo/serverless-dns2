@@ -34,7 +34,7 @@ import {
 } from './wire.js';
 import {redirectedResult, redirectTarget} from './redirects.js';
 import {minTtl} from './response.js';
-import {Flight, LATE} from './wait.js';
+import {Flight} from './wait.js';
 import type {Question, Result} from './types.js';
 
 interface UpstreamReply {
@@ -180,7 +180,8 @@ function recordLatency(started: number): void {
 async function forward(
   question: Question['raw'],
   ecs: number[] | null,
-  flags?: QueryFlags
+  flags?: QueryFlags,
+  fallbackNeeded?: () => boolean
 ): Promise<UpstreamReply> {
   const wire = buildQuery(question, ecs, flags);
   const primary = new AbortController();
@@ -195,6 +196,10 @@ async function forward(
   const backup = new Promise<UpstreamReply>((resolve, reject) => {
     const retry = () => {
       if (hedged) return;
+      if (fallbackNeeded && !fallbackNeeded()) {
+        resolve(preferred);
+        return;
+      }
       hedged = new AbortController();
       post(UPSTREAM_BACKUP ?? UPSTREAM, wire, ecs, hedged).then(
         resolve,
@@ -207,6 +212,7 @@ async function forward(
   });
   try {
     const reply = await Promise.any([preferred, backup]);
+    if (fallbackNeeded && !fallbackNeeded()) return reply;
     recordLatency(started);
     const elapsed = performance.now() - started;
     if (elapsed > SLOW_UPSTREAM_MS) {
@@ -214,7 +220,7 @@ async function forward(
     }
     return reply;
   } catch (error) {
-    logFailure(error);
+    if (!fallbackNeeded || fallbackNeeded()) logFailure(error);
     throw error;
   } finally {
     clearTimeout(timer);
@@ -240,6 +246,37 @@ export function queryFlags(q: Question): QueryFlags {
   return {dnssec: q.dnssecOk, cd: q.cd, ad: q.ad && !q.dnssecOk};
 }
 
+/** For an explicit IPv4 /0 the normal two attempts have identical bytes.
+ * Use the first successful DNS answer, with at most two requests total.
+ * If neither succeeds preserve the primary DNS error when available.
+ */
+async function raceIdentical(
+  wire: Uint8Array,
+  ecs: number[]
+): Promise<UpstreamReply> {
+  const controllers = [new AbortController(), new AbortController()];
+  const started = performance.now();
+  const errors: UpstreamReply[] = [];
+  const attempts = controllers.map(async (controller, index) => {
+    const reply = await post(UPSTREAM, wire, ecs, controller);
+    const code = rcodeOf(reply.body);
+    if (code === RCODE_NOERROR || code === RCODE_NXDOMAIN) return reply;
+    errors[index] = reply;
+    throw new Error('unsuccessful DNS reply');
+  });
+  try {
+    const answer = await Promise.any(attempts);
+    recordLatency(started);
+    return answer;
+  } catch (error) {
+    if (errors.length) return errors[0] ?? errors[1];
+    logFailure(error);
+    throw error;
+  } finally {
+    for (const controller of controllers) controller.abort();
+  }
+}
+
 /**
  * Sends one query with ECS and one without, in parallel. The ECS answer takes
  * precedence unless it is REFUSED (RFC 7871 7.1.3) or fails. Both are
@@ -250,15 +287,27 @@ export async function queryUpstream(
   ecs: number[] | null,
   flags?: QueryFlags
 ): Promise<UpstreamReply> {
-  const preferred = forward(question, ecs ?? noSubnet(), flags);
+  const fallbackEcs = noSubnet();
+  if (
+    ecs &&
+    fallbackEcs &&
+    ecs.length === fallbackEcs.length &&
+    ecs.every((byte, i) => byte === fallbackEcs[i])
+  ) {
+    return raceIdentical(buildQuery(question, ecs, flags), ecs);
+  }
+  const preferred = forward(question, ecs ?? fallbackEcs, flags);
   if (!ecs) {
     return preferred;
   }
-  const fallback = forward(question, noSubnet(), flags);
+  let needed = true;
+  const fallback = forward(question, fallbackEcs, flags, () => needed);
   void fallback.catch(() => {}); // Only read if the ECS answer is unusable.
   try {
     const reply = await preferred;
-    return rcodeOf(reply.body) === RCODE_REFUSED ? fallback : reply;
+    if (rcodeOf(reply.body) === RCODE_REFUSED) return fallback;
+    needed = false;
+    return reply;
   } catch {
     return fallback; // The subnet query failed; the other one may not have.
   }
@@ -289,6 +338,11 @@ export async function askUpstream(
 /** Queries in flight, so identical concurrent ones share one upstream call. */
 const pending = new Map<string, Flight<Result>>();
 
+/** Identity of the current lookup, used to share one Cache API read. */
+export function currentLookup(key: string): Flight<Result> | undefined {
+  return pending.get(key);
+}
+
 /** Forgets the latency average and the queries in flight (for tests). */
 export function resetUpstream(): void {
   latencyAverage = 30;
@@ -314,11 +368,13 @@ function retarget({body, ttl}: Result, q: Question): Result {
  */
 function startOwn(
   key: string,
-  task: () => Promise<Result>,
-  keepAlive?: (work: Promise<unknown>) => void
+  task: (isCurrent: () => boolean) => Promise<Result>,
+  keepAlive?: (work: Promise<unknown>) => void,
+  previous?: Flight<Result>
 ): Promise<Result> {
-  const own = task();
-  const flight = new Flight(own);
+  let flight: Flight<Result> | undefined;
+  const own = task(() => !flight || pending.get(key) === flight);
+  flight = new Flight(own, previous);
   pending.set(key, flight);
   const done = () => {
     if (pending.get(key) === flight) {
@@ -330,41 +386,19 @@ function startOwn(
   return own;
 }
 
-/**
- * Runs `task` once per `key` at a time: concurrent callers share its result.
- * A caller waits for the other one at most SHARED_WAIT_MS: if that request
- * has been cancelled its work never ends, so the caller then runs `task`
- * itself (and becomes the one others join), and takes whichever answer comes
- * first.
- */
-export async function coalesce(
+/** A waiter takes over a stalled lookup once for the entire group. */
+export function coalesce(
   key: string,
   q: Question,
-  task: () => Promise<Result>,
+  task: (isCurrent: () => boolean) => Promise<Result>,
   keepAlive?: (work: Promise<unknown>) => void
 ): Promise<Result> {
   const flight = pending.get(key);
-  if (!flight) {
-    return startOwn(key, task, keepAlive);
-  }
-  try {
-    const shared = await flight.waitFor(SHARED_WAIT_MS);
-    if (shared !== LATE) {
-      return retarget(shared, q);
-    }
-  } catch {
-    return startOwn(key, task, keepAlive); // The other failed; try on our own.
-  }
-  const own = startOwn(key, task, keepAlive);
-  const waiting = flight.wait();
-  try {
-    // Whichever ends first: the other request's answer (if it fails, ours
-    // stands in) or ours, failure included, since the other may never end.
-    return await Promise.race([
-      waiting.result.then(shared => retarget(shared, q)).catch(() => own),
-      own,
-    ]);
-  } finally {
-    waiting.leave();
-  }
+  if (!flight) return startOwn(key, task, keepAlive);
+  return flight.join(
+    SHARED_WAIT_MS,
+    previous => startOwn(key, task, keepAlive, previous),
+    shared => retarget(shared, q),
+    () => pending.get(key)
+  );
 }

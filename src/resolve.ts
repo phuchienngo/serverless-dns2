@@ -10,6 +10,7 @@ import {
   store,
   type Hit,
 } from './cache.js';
+import {SERVFAIL_CACHE_WAIT_MS} from './config.js';
 import {blockReason, nxdomain, screen} from './blocking.js';
 import {
   EDE_NETWORK_ERROR,
@@ -41,7 +42,7 @@ import {addEch, startEchProbe} from './ech.js';
 import {clientEcsReply, ecsEnabled, makeEcs} from './ecs.js';
 import {ddrAnswer, isDdr, localAnswer, typeAnswer} from './local.js';
 import type {Question, ResolveOptions, Result} from './types.js';
-import {askUpstream, coalesce, queryFlags} from './upstream.js';
+import {askUpstream, coalesce, currentLookup, queryFlags} from './upstream.js';
 
 /** Names that need no escaping in a URL (the usual case: faster to test). */
 const SAFE_NAME = /^[a-z0-9.-]+$/;
@@ -259,7 +260,7 @@ function fetchFresh(
   return coalesce(
     key,
     q,
-    async () => {
+    async isCurrent => {
       const upstream = askUpstream(q, ecs, queryFlags(q));
       const probe =
         q.type === TYPE_HTTPS
@@ -267,7 +268,7 @@ function fetchFresh(
           : null;
       const answer = await upstream;
       const result = probe ? await addEch(answer, q, probe) : answer;
-      store(cache, key, result, waitUntil);
+      if (isCurrent()) store(cache, key, result, waitUntil);
       return result;
     },
     waitUntil
@@ -287,18 +288,24 @@ async function answer(q: Question, options: ResolveOptions): Promise<Result> {
   const local = lookupLocal(key, q);
   if (local && !local.refresh) return local.result;
 
-  const fetching = fetchFresh(key, q, ecs, options);
   if (local) {
     // Serve stale or expiring data immediately. A failure leaves it intact.
-    const refreshing = fetching.catch(() => {});
+    const refreshing = fetchFresh(key, q, ecs, options).catch(() => {});
     options.waitUntil?.(refreshing);
     return local.result;
   }
 
   // Race the Cache API against upstream. coalesce keeps its owner's task
   // alive through the cache write even when a shared hit wins.
+  const fetching = fetchFresh(key, q, ecs, options);
   if (!options.cache) return fetching;
-  const shared = lookupShared(options.cache, key, q).catch(() => null);
+  const shared = lookupShared(
+    options.cache,
+    key,
+    q,
+    currentLookup(key),
+    options.waitUntil
+  ).catch(() => null);
   return firstAnswer(shared, fetching);
 }
 
@@ -314,7 +321,19 @@ export async function firstAnswer(
     shared.then(hit => hit?.result ?? null),
     fetching.catch(() => null),
   ]);
-  return first ?? (await shared)?.result ?? fetching;
+  if (!first) return (await shared)?.result ?? fetching;
+  if (rcodeOf(first.body) !== RCODE_SERVFAIL) return first;
+  // A DNS failure is still a fulfilled upstream Promise. Do not make a
+  // slow cache backend turn a quick SERVFAIL into an unbounded wait.
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeout = new Promise<null>(done => {
+      timer = setTimeout(done, SERVFAIL_CACHE_WAIT_MS, null);
+    });
+    return (await Promise.race([shared, timeout]))?.result ?? first;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

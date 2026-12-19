@@ -179,8 +179,14 @@ async function withEch(
   if (records.length && !services.length) {
     return null;
   }
+  // When the key is unavailable, an A lookup cannot affect the reply.
+  // Conversely, a non-Cloudflare answer need not wait for the key.
   const onCloudflare =
-    hintedCloudflare(body, records, probe.ranges) ?? (await probe.cloudflare);
+    hintedCloudflare(body, records, probe.ranges) ??
+    (await Promise.race([
+      probe.cloudflare,
+      probe.config.then(key => (key ? probe.cloudflare : false)),
+    ]));
   const config = onCloudflare ? await probe.config : null;
   if (!config) {
     return null;

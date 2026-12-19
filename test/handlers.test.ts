@@ -8,7 +8,7 @@ import {
   loadCloudflareRanges,
   resetCloudflareRanges,
 } from '../src/cloudflare-ips.js';
-import {PAGE_SCRIPT} from '../src/profile.js';
+import {readFileSync} from 'node:fs';
 import {
   T,
   ip4,
@@ -503,11 +503,11 @@ describe('routing', () => {
 describe('the DNS profile page', () => {
   const via = (path: string) => route(new Request(`${B}${path}`), ctx);
 
-  test('/apple is an HTML page with a script that parses', async () => {
-    const res = await via('/apple');
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type')!, /text\/html/);
-    const html = await res.text();
+  const html = readFileSync('public/apple.html', 'utf8');
+  const PAGE_SCRIPT = html.match(/<script>([\s\S]+?)<\/script>/)?.[1] ?? '';
+
+  test('/apple is an HTML page with a script that parses', () => {
+    assert.ok(PAGE_SCRIPT);
     assert.ok(html.includes('id="start"') && html.includes('mobileconfig'));
     assert.doesNotThrow(() => new Function(PAGE_SCRIPT));
   });

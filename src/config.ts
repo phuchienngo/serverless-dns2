@@ -56,6 +56,9 @@ export const HEDGE_MAX_MS = 50;
  */
 export const SHARED_WAIT_MS = 50;
 
+/** Extra time to let an in-flight Cache API hit rescue a DNS SERVFAIL. */
+export const SERVFAIL_CACHE_WAIT_MS = 15;
+
 /**
  * What `src/log.ts` writes: `warn` is failures and slow upstream answers,
  * `error` is failures only, `off` is nothing.
