@@ -39,14 +39,15 @@ export const STALE_MAX_S = 6 * 3600;
 export const STALE_TTL = 30;
 
 /**
- * Send the query again if the first try has not answered after three times
- * the recent average latency, but not sooner or later than these. Without an
+ * Hedge the preferred query after half the recent latency, within these
+ * bounds. Give the speculative no-subnet fallback more time. Without an
  * UPSTREAM_BACKUP the second try goes to the same host, and so usually shares
  * the open connection: no new handshake, but it only helps against a slow
  * request, not a slow connection.
  */
-export const HEDGE_MIN_MS = 15;
-export const HEDGE_MAX_MS = 50;
+export const HEDGE_MIN_MS = 3;
+export const HEDGE_MAX_MS = 8;
+export const FALLBACK_HEDGE_MS = 50;
 
 /**
  * How long a request waits for work that another request started (the same

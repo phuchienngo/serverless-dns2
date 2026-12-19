@@ -143,12 +143,31 @@ export function parseQuestion(buf: Uint8Array): Question {
   if (offset + 4 > buf.length) {
     throw new Error('truncated');
   }
-  // The question has already been validated. With no records there is
-  // nothing else to parse, including for a query without EDNS.
-  const {opt, malformed} =
-    view.getUint32(6) || view.getUint16(10)
-      ? findOpt(buf)
-      : {opt: null, malformed: false};
+  // The usual EDNS query ends in one root-owned OPT with no options.
+  // Its position is known, so avoid walking the question and records again.
+  const hasOtherRecords = view.getUint32(6) !== 0;
+  const additional = view.getUint16(10);
+  const start = offset + 4;
+  let opt: QueryOpt | null = null;
+  let malformed = false;
+  if (
+    !hasOtherRecords &&
+    additional === 1 &&
+    buf.length === start + 11 &&
+    buf[start] === 0 &&
+    view.getUint16(start + 1) === TYPE_OPT &&
+    view.getUint16(start + 9) === 0
+  ) {
+    opt = {
+      flags: view.getUint16(start + 7),
+      version: buf[start + 6],
+      padding: false,
+      cookie: null,
+      ecs: null,
+    };
+  } else if (additional || hasOtherRecords) {
+    ({opt, malformed} = findOpt(buf));
+  }
   return {
     id: view.getUint16(0),
     name: lowerAscii(labels.join('.')),

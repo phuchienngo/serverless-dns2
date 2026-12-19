@@ -366,21 +366,30 @@ describe('forwarding to the upstream', () => {
     assert.equal(second.msg.id, 7);
   });
 
-  test('concurrent identical questions share one upstream call', async () => {
-    const name = fresh();
-    useUpstream(async q => {
-      await new Promise(resolve => setTimeout(resolve, 30));
-      return answerA(q);
+  for (const slow of [false, true]) {
+    const attempts = slow ? 2 : 1;
+    test(`concurrent questions share ${attempts} upstream attempt(s)`, async () => {
+      const name = fresh();
+      let release!: () => void;
+      const gate = new Promise<void>(done => (release = done));
+      useUpstream(async q => {
+        if (slow && upstream.calls.length === 1) await gate;
+        return answerA(q);
+      });
+      try {
+        const results = await Promise.all(
+          [1, 2, 3, 4].map(id => ask(name, T.A, {id}))
+        );
+        assert.equal(upstream.calls.length, attempts);
+        assert.deepEqual(
+          results.map(r => r.msg.id),
+          [1, 2, 3, 4]
+        );
+      } finally {
+        release();
+      }
     });
-    const results = await Promise.all(
-      [1, 2, 3, 4].map(id => ask(name, T.A, {id}))
-    );
-    assert.equal(upstream.calls.length, 1);
-    assert.deepEqual(
-      results.map(r => r.msg.id),
-      [1, 2, 3, 4]
-    );
-  });
+  }
 
   test('one cache write for all callers sharing an upstream answer', async () => {
     const name = fresh();

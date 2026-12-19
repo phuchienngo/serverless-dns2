@@ -108,7 +108,8 @@ Run `bun run bench` after `bun run build-lists` to measure `route()` locally wit
 - Serve-stale: an expired answer (up to 6 h past its TTL) is returned at once with TTL 30 and renewed in the background.
 - The Cache API lookup and upstream call run in parallel. On DNS SERVFAIL, the Worker allows up to 15 ms for an outstanding cache hit.
 - For an explicit IPv4 ECS /0, the two identical queries race for the first NOERROR or NXDOMAIN reply. Otherwise the subnet answer has priority, and the fallback stops retrying once the subnet succeeds.
-- Ordinary upstream queries wait three times the recent average latency, bounded to 15–50 ms. If the query is still pending,
+- The isolate remembers up to 2,048 name decisions, shared across record types and cleared when the rules change. Each answer still goes through the rebinding and CNAME checks.
+- Preferred upstream queries wait half the recent average latency, bounded to 3–8 ms. A speculative fallback without a subnet waits 50 ms. If the query is still pending,
   it sends a second request to `UPSTREAM_BACKUP` if set, or to `UPSTREAM` again, usually on the same connection.
   A failed attempt triggers the retry immediately. The first valid answer wins.
 - These speed-ups cost the upstream extra queries (every cache miss in the isolate's memory asks it, a slow query is sent twice, and with ECS on every query is sent twice): see "Trade-offs" in `FEATURES.md`.

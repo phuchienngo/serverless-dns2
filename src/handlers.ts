@@ -102,6 +102,9 @@ async function resolveOrFail(
  */
 function decodeDnsParam(param: string): Uint8Array {
   // The API accepts both standard and URL-safe base64.
+  if (!param.includes('+') && !param.includes('/')) {
+    return Uint8Array.fromBase64(param, {alphabet: 'base64url'});
+  }
   return Uint8Array.fromBase64(param.replace(/-/g, '+').replace(/_/g, '/'));
 }
 
@@ -296,8 +299,9 @@ export function route(
   ctx: Context
 ): Promise<Response> | Response {
   const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, '');
-  const params = url.searchParams;
+  const path = url.pathname.endsWith('/')
+    ? url.pathname.replace(/\/+$/, '')
+    : url.pathname;
   if (path === '/resolve') {
     return handleJson(request, ctx, url);
   }
@@ -308,6 +312,8 @@ export function route(
     return textResponse('not found', 404);
   }
   const json =
-    request.method === 'GET' && !params.has('dns') && params.has('name');
+    request.method === 'GET' &&
+    !url.searchParams.has('dns') &&
+    url.searchParams.has('name');
   return json ? handleJson(request, ctx, url) : handle(request, ctx, url);
 }

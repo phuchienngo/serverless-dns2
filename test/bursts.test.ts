@@ -364,3 +364,26 @@ test('clients arriving after a Cache API miss share it while upstream is pending
   await Promise.all([owner, later]);
   assert.equal(cache.reads, 1);
 });
+
+test('a second ECS attempt can win before the speculative fallback retries', async () => {
+  const hold = gate();
+  let preferred = 0;
+  let fallback = 0;
+  upstream = mockUpstream(async q => {
+    if (q.opt?.options.find(o => o.code === 8)?.data[2] === 0) {
+      fallback++;
+      await hold.waiting;
+    } else if (++preferred === 1) {
+      await hold.waiting;
+    }
+    return answer(q);
+  });
+  try {
+    const reply = await ask(1, {ip: '203.0.113.72'});
+    assert.equal(parseMsg(reply.body).rcode, 0);
+    assert.equal(preferred, 2);
+    assert.equal(fallback, 1);
+  } finally {
+    hold.release();
+  }
+});

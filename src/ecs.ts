@@ -47,11 +47,25 @@ function parseIp(ip: string): {family: number; bytes: number[]} | null {
   }
 
   if (!ip.includes(':')) {
-    const parts = ip.split('.');
-    const valid =
-      parts.length === 4 &&
-      parts.every(p => /^\d{1,3}$/.test(p) && Number(p) < 256);
-    return valid ? {family: FAMILY_IPV4, bytes: parts.map(Number)} : null;
+    // Parse and validate each octet once. Most cache keys use this path.
+    const bytes: number[] = [];
+    let octet = 0;
+    let digits = 0;
+    for (let i = 0; i < ip.length; i++) {
+      const c = ip.charCodeAt(i);
+      if (c === 46) {
+        if (!digits || bytes.length === 3) return null;
+        bytes.push(octet);
+        octet = digits = 0;
+      } else {
+        if (c < 48 || c > 57 || ++digits > 3) return null;
+        octet = octet * 10 + c - 48;
+        if (octet > 255) return null;
+      }
+    }
+    if (!digits || bytes.length !== 3) return null;
+    bytes.push(octet);
+    return {family: FAMILY_IPV4, bytes};
   }
 
   const halves = ip.split('::');

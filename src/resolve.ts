@@ -98,7 +98,7 @@ async function ddrResult(
   const {host} = options;
   const owner = encodeName(host);
   const lookups = await Promise.allSettled(
-    [TYPE_A, TYPE_AAAA].map(type =>
+    [TYPE_A, TYPE_AAAA].map(async type =>
       // Same options for both, and no subnet, so that they share cache entries.
       answer(makeQuestion(host, type), {...options, ecs: null})
     )
@@ -130,7 +130,8 @@ export async function resolve(
   q: Question,
   options: ResolveOptions
 ): Promise<Result> {
-  const result = await resolveQuestion(q, options);
+  const answer = resolveQuestion(q, options);
+  const result = answer instanceof Promise ? await answer : answer;
   const cookie = q.cookie
     ? await cookieOption(q, options.ip, options.env.COOKIE_SECRET)
     : null;
@@ -199,10 +200,11 @@ function shape(
   });
 }
 
-async function resolveQuestion(
+// Local answers and RAM hits can be screened and shaped in this turn.
+function resolveQuestion(
   q: Question,
   options: ResolveOptions
-): Promise<Result> {
+): Result | Promise<Result> {
   const {host} = options;
 
   const special =
@@ -218,14 +220,18 @@ async function resolveQuestion(
   if (reason) {
     return nxdomain(q, reason);
   }
-  const result = answer(q, options).then(result => screen(q, result));
+  const pending = answer(q, options);
+  const result =
+    pending instanceof Promise
+      ? pending.then(reply => screen(q, reply))
+      : screen(q, pending);
   if (!options.dns64) {
     return result;
   }
   const key = dns64Key(q, options);
-  const lookup = (other: Question) =>
+  const lookup = async (other: Question) =>
     resolveQuestion(other, {...options, dns64: false});
-  return withDns64(q, key, result, lookup);
+  return withDns64(q, key, Promise.resolve(result), lookup);
 }
 
 /**
@@ -279,7 +285,10 @@ function fetchFresh(
  * Answers a question that is neither special nor blocked: local rules, then
  * the caches and the upstream resolver.
  */
-async function answer(q: Question, options: ResolveOptions): Promise<Result> {
+function answer(
+  q: Question,
+  options: ResolveOptions
+): Result | Promise<Result> {
   const typed = typeAnswer(q);
   if (typed) return typed;
 

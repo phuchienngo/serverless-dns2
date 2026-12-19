@@ -4,6 +4,7 @@
  */
 
 import {
+  FALLBACK_HEDGE_MS,
   HEDGE_MAX_MS,
   HEDGE_MIN_MS,
   SHARED_WAIT_MS,
@@ -172,8 +173,8 @@ function recordLatency(started: number): void {
 }
 
 /**
- * Sends a query to the upstream resolver. If it has not answered after about
- * three times its recent latency, the query is sent again (to UPSTREAM_BACKUP
+ * Hedge the preferred lookup early. A speculative fallback is only used
+ * on failure or REFUSED, so delay its retry (to UPSTREAM_BACKUP
  * if set, else to UPSTREAM, usually on the same connection), and the first
  * answer wins.
  */
@@ -186,10 +187,9 @@ async function forward(
   const wire = buildQuery(question, ecs, flags);
   const primary = new AbortController();
   let hedged: AbortController | undefined;
-  const delay = Math.min(
-    HEDGE_MAX_MS,
-    Math.max(HEDGE_MIN_MS, 3 * latencyAverage)
-  );
+  const delay = fallbackNeeded
+    ? FALLBACK_HEDGE_MS
+    : Math.min(HEDGE_MAX_MS, Math.max(HEDGE_MIN_MS, latencyAverage / 2));
   const started = performance.now();
   const preferred = post(UPSTREAM, wire, ecs, primary);
   let timer: ReturnType<typeof setTimeout> | null = null;
