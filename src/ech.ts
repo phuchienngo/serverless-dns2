@@ -59,15 +59,12 @@ export function resetEch(): void {
 
 /** @return Whether any of the name's A records is a Cloudflare address. */
 async function behindCloudflare(
-  name: string,
-  ecs: number[] | null,
+  lookupA: () => Promise<Result>,
   ranges: readonly Ipv4Block[]
 ): Promise<boolean> {
-  const question = [...encodeName(name), ...u16(TYPE_A), 0, 1];
-  const {body, records} = await queryUpstream(question, ecs);
-  return records.some(
+  const {body} = await lookupA();
+  return parseAnswers(body).some(
     a =>
-      a.section === 'answer' &&
       a.type === TYPE_A &&
       a.length === 4 &&
       inBlocks(body.subarray(a.data, a.end), ranges)
@@ -94,7 +91,7 @@ interface EchProbe {
  */
 export function startEchProbe(
   q: Question,
-  ecs: number[] | null,
+  lookupA: () => Promise<Result>,
   keepAlive?: (work: Promise<unknown>) => void
 ): EchProbe | null {
   if (q.type !== TYPE_HTTPS || q.dnssecOk) {
@@ -105,7 +102,7 @@ export function startEchProbe(
     return null;
   }
   const probe = {
-    cloudflare: behindCloudflare(q.name, ecs, ranges).catch(() => false),
+    cloudflare: behindCloudflare(lookupA, ranges).catch(() => false),
     config: echConfig.get(undefined, keepAlive),
     ranges,
   };

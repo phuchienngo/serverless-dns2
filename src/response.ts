@@ -76,6 +76,19 @@ export interface Ede {
   text: string;
 }
 
+// Only the minimum TTL varies between negative answers.
+let soa: number[] | undefined;
+function soaFields(): number[] {
+  return (soa ??= [
+    ...encodeName('dns.invalid'),
+    ...encodeName('hostmaster.invalid'),
+    ...u32(1), // Serial.
+    ...u32(3600), // Refresh.
+    ...u32(600), // Retry.
+    ...u32(86400), // Expire.
+  ]);
+}
+
 /**
  * Builds a response message for the given question.
  * @param records Resource records, already encoded.
@@ -113,15 +126,7 @@ export function respondNegative(
   ttl: number,
   ede?: Ede
 ): Uint8Array {
-  const rdata = [
-    ...encodeName('dns.invalid'), // MNAME.
-    ...encodeName('hostmaster.invalid'), // RNAME.
-    ...u32(1), // Serial.
-    ...u32(3600), // Refresh.
-    ...u32(600), // Retry.
-    ...u32(86400), // Expire.
-    ...u32(ttl), // Minimum: the negative-caching TTL.
-  ];
+  const rdata = [...soaFields(), ...u32(ttl)];
   return build(q, rcode, [], [makeRecord(TYPE_SOA, ttl, rdata)], ede);
 }
 
@@ -145,14 +150,23 @@ function build(
     ...u16(authority.length),
     ...u16(additional.length + (opt.length ? 1 : 0)), // Additional + OPT.
   ];
-  return new Uint8Array([
-    ...header,
-    ...q.raw,
-    ...answers.flat(),
-    ...authority.flat(),
-    ...additional.flat(),
-    ...opt,
-  ]);
+  const sections = [answers, authority, additional];
+  let size = HEADER_BYTES + q.raw.length + opt.length;
+  for (const section of sections) {
+    for (const record of section) size += record.length;
+  }
+  const body = new Uint8Array(size);
+  body.set(header);
+  body.set(q.raw, HEADER_BYTES);
+  let at = HEADER_BYTES + q.raw.length;
+  for (const section of sections) {
+    for (const record of section) {
+      body.set(record, at);
+      at += record.length;
+    }
+  }
+  body.set(opt, at);
+  return body;
 }
 
 /** @return An EDNS option: its code, its length and the data. */

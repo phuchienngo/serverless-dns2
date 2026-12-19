@@ -297,6 +297,22 @@ describe('shared cache (Cache API)', () => {
     assert.ok(lookupLocal(key, question()));
   });
 
+  test('a late shared hit cannot overwrite a newer local answer', async () => {
+    const cache = new FakeCache();
+    const key = uniqueKey();
+    cache.entries.set(
+      key,
+      new Response(answer(90), {
+        headers: {'x-t': String(START / 1000), 'x-ttl': '90'},
+      })
+    );
+    const pending = lookupShared(cache as unknown as Cache, key, question());
+    tick(5);
+    store(undefined, key, {body: answer(300), ttl: 300});
+    await pending;
+    assert.equal(lookupLocal(key, question())!.result.ttl, 300);
+  });
+
   test('ignores an entry without its timestamps', async () => {
     const cache = new FakeCache();
     const key = uniqueKey();

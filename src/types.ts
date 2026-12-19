@@ -9,7 +9,7 @@ export interface Question {
   id: number;
   name: string;
   type: number;
-  raw: number[];
+  raw: Uint8Array | number[];
   edns: boolean;
   /** The DO bit of that record: the client wants DNSSEC records. */
   dnssecOk: boolean;

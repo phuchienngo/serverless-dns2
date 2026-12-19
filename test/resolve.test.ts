@@ -382,6 +382,25 @@ describe('forwarding to the upstream', () => {
     );
   });
 
+  test('one cache write for all callers sharing an upstream answer', async () => {
+    const name = fresh();
+    let writes = 0;
+    const cache = {
+      match: async () => undefined,
+      put: async () => {
+        writes++;
+      },
+    };
+    const answers = await Promise.all(
+      [1, 2, 3].map(id => ask(name, T.A, {id}, {cache}))
+    );
+    assert.deepEqual(
+      answers.map(a => a.msg.id),
+      [1, 2, 3]
+    );
+    assert.equal(writes, 1);
+  });
+
   test('SERVFAIL from the upstream is returned but not cached', async () => {
     const name = fresh();
     useUpstream(q =>
@@ -459,6 +478,27 @@ describe('forwarding to the upstream', () => {
     const {msg} = await ask(fresh(), T.A);
     assert.deepEqual([...msg.answer[0].rdata], ip4('198.51.100.7'));
     assert.equal(upstream.calls.length, 2);
+  });
+
+  test('an immediate failure retries before the hedge timer fires', async () => {
+    const setTimer = globalThis.setTimeout;
+    let fired = false;
+    globalThis.setTimeout = ((fn: () => void, delay?: number) =>
+      setTimer(() => {
+        if (delay === HEDGE_MAX_MS) fired = true;
+        fn();
+      }, delay)) as typeof setTimeout;
+    try {
+      useUpstream(q => {
+        if (upstream.calls.length === 1) throw new Error('connection reset');
+        return answerA(q);
+      });
+      assert.equal((await ask(fresh(), T.A)).msg.answer.length, 1);
+      assert.equal(fired, false);
+      assert.equal(upstream.calls.length, 2);
+    } finally {
+      globalThis.setTimeout = setTimer;
+    }
   });
 
   test('a fast upstream answer cancels the hedge timer', async () => {
@@ -997,6 +1037,53 @@ describe('best-effort ECH for Cloudflare-hosted names', () => {
       'alpn, ech: keys in increasing order'
     );
     assert.ok(Buffer.from(record.rdata).includes(Buffer.from(ECH_CONFIG)));
+  });
+
+  test('ECH reuses a fresh A lookup only for the same subnet', async () => {
+    cloudflareUpstream();
+    const name = fresh('cf');
+    const options = withRanges({ip: '203.0.113.7'});
+    await ask(name, T.A, {}, options);
+    const {msg} = await ask(name, T.HTTPS, {}, options);
+    assert.equal(msg.answer.length, 1);
+    const probes = () =>
+      upstream.calls.filter(c => c.query.question[0].type === T.A);
+    assert.equal(probes().length, 2, 'the original A with ECS and fallback');
+    await ask(name, T.HTTPS, {}, {ip: '203.0.114.7'});
+    assert.equal(probes().length, 4);
+  });
+
+  test('ECH ignores stale A data and answers for different DNSSEC flags', async () => {
+    testClock.set(1_800_000_000_000);
+    cloudflareUpstream();
+    const options = withRanges();
+    const name = fresh('cf');
+    await ask(name, T.A, {}, options);
+    testClock.tick(61_000);
+    await ask(name, T.A, {do: true}, options);
+    const {msg} = await ask(name, T.HTTPS, {}, options);
+    assert.equal(msg.answer.length, 1);
+    assert.equal(
+      upstream.calls.filter(c => c.query.question[0].type === T.A).length,
+      3
+    );
+  });
+
+  test('the HTTPS probe and a concurrent A query share one lookup', async () => {
+    cloudflareUpstream();
+    const name = fresh('cf');
+    const options = withRanges();
+    const [https, a] = await Promise.all([
+      ask(name, T.HTTPS, {}, options),
+      ask(name, T.A, {id: 7}, options),
+    ]);
+    assert.equal(https.msg.answer.length, 1);
+    assert.equal(a.msg.id, 7);
+    assert.equal(a.msg.answer[0].type, T.A);
+    assert.equal(
+      upstream.calls.filter(c => c.query.question[0].type === T.A).length,
+      1
+    );
   });
 
   test('the A probe for ECH uses the no-ECS fallback after REFUSED', async () => {

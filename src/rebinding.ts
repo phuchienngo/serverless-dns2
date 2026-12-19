@@ -49,10 +49,9 @@ export function isPrivateV4(a: ArrayLike<number>): boolean {
  *     private IPv4 address. `::` is not counted, like 0.0.0.0.
  */
 export function isPrivateV6(a: ArrayLike<number>): boolean {
-  const leading = (n: number) =>
-    a.length >= n &&
-    Array.from({length: n}, (_, i) => a[i]).every(b => b === 0);
-  if (leading(15)) {
+  let zeros = 0;
+  while (zeros < 15 && a[zeros] === 0) zeros++;
+  if (zeros === 15) {
     return a[15] === 1; // ::1 (and :: is not).
   }
   if ((a[0] & 0xfe) === 0xfc) {
@@ -61,7 +60,7 @@ export function isPrivateV6(a: ArrayLike<number>): boolean {
   if (a[0] === 0xfe && (a[1] & 0xc0) === 0x80) {
     return true;
   }
-  const mapped = leading(10) && a[10] === 0xff && a[11] === 0xff;
+  const mapped = zeros === 10 && a[10] === 0xff && a[11] === 0xff;
   return mapped && isPrivateV4([a[12], a[13], a[14], a[15]]);
 }
 

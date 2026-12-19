@@ -7,7 +7,6 @@ import {
   FAMILY_IPV6,
   OPTION_ECS,
 } from './constants.js';
-import {ednsOption} from './response.js';
 import {u16} from './wire.js';
 
 let enabled = ECS_ENABLED;
@@ -66,15 +65,17 @@ function parseIp(ip: string): {family: number; bytes: number[]} | null {
   if (tooLong) {
     return null;
   }
-  const zeros = Array(8 - head.length - tail.length).fill('0');
-  const groups = [...head, ...zeros, ...tail];
-  if (!groups.every(g => /^[0-9a-f]{1,4}$/i.test(g))) {
-    return null;
+  const bytes = new Array<number>(16).fill(0);
+  for (const groups of [head, tail]) {
+    let at = groups === head ? 0 : 16 - tail.length * 2;
+    for (const group of groups) {
+      if (!/^[0-9a-f]{1,4}$/i.test(group)) return null;
+      const n = parseInt(group, 16);
+      bytes[at++] = n >> 8;
+      bytes[at++] = n & 255;
+    }
   }
-  return {
-    family: FAMILY_IPV6,
-    bytes: groups.flatMap(g => u16(parseInt(g, 16))),
-  };
+  return {family: FAMILY_IPV6, bytes};
 }
 
 /**
@@ -128,8 +129,8 @@ function buildOption(family: number, address: number[], prefix: number) {
   if (partialBits) {
     bytes[byteCount - 1] &= (0xff << (8 - partialBits)) & 0xff; // Zero the rest.
   }
-  const data = [...u16(family), prefix, 0, ...bytes];
-  return ednsOption(OPTION_ECS, data);
+  // Both supported families and the option length fit in one low byte.
+  return [0, OPTION_ECS, 0, 4 + byteCount, 0, family, prefix, 0, ...bytes];
 }
 
 /**
@@ -168,8 +169,7 @@ export function clientEcs(data: Uint8Array | null): number[] | null {
   if (source === 0 || address.every(b => b === 0)) {
     return buildOption(family, [], 0);
   }
-  const padded = [...address, ...Array(spec.bits / 8 - address.length).fill(0)];
-  return buildOption(family, padded, Math.min(source, spec.prefix));
+  return buildOption(family, address, Math.min(source, spec.prefix));
 }
 
 /**

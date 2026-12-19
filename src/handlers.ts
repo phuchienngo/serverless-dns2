@@ -101,8 +101,8 @@ async function resolveOrFail(
  * @param param base64url, with or without padding.
  */
 function decodeDnsParam(param: string): Uint8Array {
-  const base64 = param.replace(/-/g, '+').replace(/_/g, '/');
-  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+  // The API accepts both standard and URL-safe base64.
+  return Uint8Array.fromBase64(param.replace(/-/g, '+').replace(/_/g, '/'));
 }
 
 /**
@@ -110,10 +110,9 @@ function decodeDnsParam(param: string): Uint8Array {
  */
 export async function handle(
   request: Request,
-  ctx: Context
+  ctx: Context,
+  url = new URL(request.url)
 ): Promise<Response> {
-  const url = new URL(request.url);
-
   const method = request.method;
   if (method !== 'GET' && method !== 'POST') {
     return textResponse('method not allowed', 405, {allow: 'GET, POST'});
@@ -205,9 +204,9 @@ function flag(params: URLSearchParams, key: string): boolean {
  */
 export async function handleJson(
   request: Request,
-  ctx: Context
+  ctx: Context,
+  url = new URL(request.url)
 ): Promise<Response> {
-  const url = new URL(request.url);
   const params = url.searchParams;
   if (request.method === 'HEAD') {
     return textResponse('bad request', 400, {allow: 'GET'});
@@ -300,7 +299,7 @@ export function route(
   const path = url.pathname.replace(/\/+$/, '');
   const params = url.searchParams;
   if (path === '/resolve') {
-    return handleJson(request, ctx);
+    return handleJson(request, ctx, url);
   }
   if (path === '/apple') {
     return profileResponse();
@@ -313,5 +312,5 @@ export function route(
   }
   const json =
     request.method === 'GET' && !params.has('dns') && params.has('name');
-  return json ? handleJson(request, ctx) : handle(request, ctx);
+  return json ? handleJson(request, ctx, url) : handle(request, ctx, url);
 }

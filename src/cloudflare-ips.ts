@@ -17,7 +17,8 @@ export interface CloudflareIps {
   v6prefix: string | null;
 }
 
-let blocks: Ipv4Block[] = [];
+let cidrs: string[] = [];
+let blocks: Ipv4Block[] | undefined;
 let pinning = {
   pinnable: [] as readonly string[],
   v6prefix: null as string | null,
@@ -26,16 +27,17 @@ let pinning = {
 /**
  * Sets what is known.
  * @param ips Missing parts are empty.
- * @throws If a published range is not a valid IPv4 range.
+ * The build validates the CIDRs. Only HTTPS probes need them parsed.
  */
 export function loadCloudflareRanges(ips: Partial<CloudflareIps>): void {
-  blocks = parseCidrs(ips.v4 ?? []);
+  cidrs = ips.v4 ?? [];
+  blocks = undefined;
   pinning = {pinnable: ips.pinnable ?? [], v6prefix: ips.v6prefix ?? null};
 }
 
 /** @return Cloudflare's published IPv4 ranges. */
 export function getCloudflareRanges(): readonly Ipv4Block[] {
-  return blocks;
+  return (blocks ??= parseCidrs(cidrs));
 }
 
 /** @return The ranges that answer for this domain, and its IPv6 prefix. */

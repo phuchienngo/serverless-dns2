@@ -18,7 +18,6 @@ import {
   questionCount,
   rcodeOf,
   readRecords,
-  u16,
 } from './wire.js';
 import type {Question, Result} from './types.js';
 
@@ -27,6 +26,8 @@ interface Entry {
   body: Uint8Array;
   storedAt: number;
   ttl: number;
+  /** Byte offsets of TTL fields, recorded on the first hit. */
+  ttlOffsets?: number[];
 }
 
 /** Least-recently-used cache backed by a Map (which keeps insert order). */
@@ -119,15 +120,14 @@ function serve(
           1,
           Math.ceil((entry.storedAt + entry.ttl * 1000 - now) / 1000)
         );
-  body.set(u16(q.id), 0);
+  const view = new DataView(body.buffer);
+  view.setUint16(0, q.id);
   body.set(q.raw, HEADER_BYTES); // Same length as stored; restores the client's case.
   try {
-    const view = new DataView(body.buffer);
-    for (const record of readRecords(body)) {
-      if (record.type !== TYPE_OPT) {
-        view.setUint32(record.start + 4, remaining); // OPT has no TTL.
-      }
-    }
+    entry.ttlOffsets ??= readRecords(body)
+      .filter(r => r.type !== TYPE_OPT)
+      .map(r => r.start + 4);
+    for (const offset of entry.ttlOffsets) view.setUint32(offset, remaining);
   } catch {
     return null; // An entry that does not parse is treated as a miss.
   }
@@ -191,8 +191,15 @@ export async function lookupShared(
   if (!(entry.storedAt > 0 && entry.ttl > 0)) {
     return null;
   }
-  localCache.put(key, entry);
-  return serve(entry, q, Date.now());
+  const result = serve(entry, q, Date.now());
+  if (result) {
+    // A Cache API read can finish after an upstream refresh. Timestamps
+    // in the shared cache have only second precision, so prefer RAM on ties.
+    const current = localCache.get(key);
+    if (!current || current.storedAt < entry.storedAt)
+      localCache.put(key, entry);
+  }
+  return result;
 }
 
 /**

@@ -52,8 +52,10 @@ const PRIVATE_REVERSE = [
  */
 export function isUndelegated(name: string): boolean {
   const tld = name.slice(name.lastIndexOf('.') + 1);
+  if (tld !== 'arpa') {
+    return PRIVATE_TLDS.has(tld);
+  }
   return (
-    PRIVATE_TLDS.has(tld) ||
     name === 'home.arpa' ||
     name.endsWith('.home.arpa') ||
     PRIVATE_REVERSE.some(pattern => pattern.test(name))

@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "bench": "bun ./test/latency.bench.ts",
     "check": "tsc --noEmit && tsc --noEmit -p scripts && tsc --noEmit -p test",
     "format": "prettier --write src",
     "deploy": "bun run build-lists && wrangler deploy",

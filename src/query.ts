@@ -143,12 +143,17 @@ export function parseQuestion(buf: Uint8Array): Question {
   if (offset + 4 > buf.length) {
     throw new Error('truncated');
   }
-  const {opt, malformed} = findOpt(buf);
+  // The question has already been validated. With no records there is
+  // nothing else to parse, including for a query without EDNS.
+  const {opt, malformed} =
+    view.getUint32(6) || view.getUint16(10)
+      ? findOpt(buf)
+      : {opt: null, malformed: false};
   return {
     id: view.getUint16(0),
     name: lowerAscii(labels.join('.')),
     type: view.getUint16(offset),
-    raw: Array.from(buf.subarray(HEADER_BYTES, offset + 4)),
+    raw: buf.subarray(HEADER_BYTES, offset + 4),
     edns: opt !== null,
     dnssecOk: !!opt && (opt.flags & FLAG_DO) !== 0,
     cd: (buf[3] & FLAG_CD) !== 0,
@@ -200,7 +205,7 @@ export function makeQuestion(
  *     `dnssec` sets the DO bit, `cd` sets the CD bit.
  */
 export function buildQuery(
-  question: number[],
+  question: Question['raw'],
   ecs: number[] | null,
   {
     dnssec = false,
@@ -208,30 +213,21 @@ export function buildQuery(
     ad = false,
   }: {dnssec?: boolean; cd?: boolean; ad?: boolean} = {}
 ): Uint8Array {
-  const option = ecs ?? [];
-  const opt = [
-    0, // Root name.
-    ...u16(TYPE_OPT),
-    ...u16(PAYLOAD_SIZE_UPSTREAM),
-    0, // Extended RCODE.
-    0, // Version.
-    ...u16(dnssec ? FLAG_DO : 0),
-    ...u16(option.length),
-    ...option,
-  ];
-  const header = [
-    0,
-    0, // Id.
-    FLAG_RD,
-    (cd ? FLAG_CD : 0) | (ad ? FLAG_AD : 0),
-    0,
-    1, // One question.
-    0,
-    0,
-    0,
-    0,
-    0,
-    1, // One additional record: OPT.
-  ];
-  return new Uint8Array([...header, ...question, ...opt]);
+  const opt = HEADER_BYTES + question.length;
+  const data = opt + 11; // Root owner and fixed fields of OPT.
+  const wire = new Uint8Array(data + (ecs?.length ?? 0));
+  const view = new DataView(wire.buffer);
+  wire[2] = FLAG_RD;
+  wire[3] = (cd ? FLAG_CD : 0) | (ad ? FLAG_AD : 0);
+  wire[5] = 1; // One question.
+  wire[11] = 1; // One additional record.
+  wire.set(question, HEADER_BYTES);
+  view.setUint16(opt + 1, TYPE_OPT);
+  view.setUint16(opt + 3, PAYLOAD_SIZE_UPSTREAM);
+  if (dnssec) view.setUint16(opt + 7, FLAG_DO);
+  if (ecs) {
+    view.setUint16(opt + 9, ecs.length);
+    wire.set(ecs, data);
+  }
+  return wire;
 }

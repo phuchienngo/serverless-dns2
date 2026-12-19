@@ -42,7 +42,7 @@ interface UpstreamReply {
   records: DnsRecord[];
 }
 
-const lower = (b: Uint8Array) => b.map(c => (c >= 65 && c <= 90 ? c + 32 : c));
+const lower = (c: number) => (c >= 65 && c <= 90 ? c + 32 : c);
 
 /**
  * @return Whether `reply` answers `query`: the same id and the same question
@@ -64,10 +64,12 @@ function answers(query: Uint8Array, reply: Uint8Array): boolean {
   if (questionCount(reply) !== 1 || reply.length < end) {
     return false;
   }
-  const asked = lower(query.subarray(HEADER_BYTES, end));
-  return lower(reply.subarray(HEADER_BYTES, end)).every(
-    (c, i) => c === asked[i]
-  );
+  for (let i = HEADER_BYTES; i < end; i++) {
+    if (query[i] === reply[i]) continue;
+    // Only letters in the name are case insensitive, never QTYPE or QCLASS.
+    if (i >= end - 4 || lower(query[i]) !== lower(reply[i])) return false;
+  }
+  return true;
 }
 
 /**
@@ -75,14 +77,18 @@ function answers(query: Uint8Array, reply: Uint8Array): boolean {
  * source prefix or address) must be dropped. No subnet in the reply means
  * scope 0, and a query that sent source prefix 0 has nothing to match.
  */
-function echoesSubnet(query: Uint8Array, reply: Uint8Array): boolean {
-  const sent = optOptions(query).find(o => o.code === OPTION_ECS)?.data;
-  const got = optOptions(reply).find(o => o.code === OPTION_ECS)?.data;
-  if (!sent || sent[2] === 0 || !got) {
-    return true;
-  }
+function echoesSubnet(
+  ecs: number[] | null,
+  reply: Uint8Array,
+  records: DnsRecord[]
+): boolean {
+  // The sent option includes its four-byte code and length header.
+  if (!ecs || ecs[6] === 0) return true;
+  const got = optOptions(reply, records).find(o => o.code === OPTION_ECS)?.data;
   return (
-    got.length === sent.length && sent.every((b, i) => i === 3 || b === got[i])
+    !got ||
+    (got.length === ecs.length - 4 &&
+      got.every((b, i) => i === 3 || b === ecs[i + 4]))
   );
 }
 
@@ -92,6 +98,7 @@ function echoesSubnet(query: Uint8Array, reply: Uint8Array): boolean {
 async function post(
   url: string,
   wire: Uint8Array,
+  ecs: number[] | null,
   controller: AbortController
 ): Promise<UpstreamReply> {
   const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
@@ -112,24 +119,32 @@ async function post(
     if (
       body.length < HEADER_BYTES ||
       (body[2] & FLAG_QR_OR_RA) === 0 ||
-      !answers(wire, body) ||
-      !echoesSubnet(wire, body)
+      !answers(wire, body)
     ) {
       throw new Error('bad upstream response');
     }
-    return {body, records: readRecords(body)};
+    const records = readRecords(body);
+    if (!echoesSubnet(ecs, body, records)) {
+      throw new Error('bad upstream response');
+    }
+    return {body, records};
   } finally {
     clearTimeout(timer);
   }
 }
 
-const UPSTREAM_HOST = new URL(UPSTREAM).host;
+// Most isolates never log a slow answer or a failure.
+let host: string | undefined;
+function upstreamHost(): string {
+  return (host ??= new URL(UPSTREAM).host);
+}
 
 /** Logs an answer that took `elapsed` ms. */
 function logSlow(elapsed: number, hedged: boolean): void {
+  const host = upstreamHost();
   const ms = Math.round(elapsed);
-  logEvent('warn', 'slow_upstream', `${UPSTREAM_HOST} answered in ${ms} ms`, {
-    host: UPSTREAM_HOST,
+  logEvent('warn', 'slow_upstream', `${host} answered in ${ms} ms`, {
+    host,
     ms,
     hedged,
   });
@@ -137,12 +152,13 @@ function logSlow(elapsed: number, hedged: boolean): void {
 
 /** Logs a query that failed on every try. */
 function logFailure(error: unknown): void {
+  const host = upstreamHost();
   const cause = describeError(error);
   logEvent(
     'error',
     'upstream_failed',
-    `${UPSTREAM_HOST} failed: ${cause}`,
-    {host: UPSTREAM_HOST, cause},
+    `${host} failed: ${cause}`,
+    {host, cause},
     error
   );
 }
@@ -161,7 +177,12 @@ function recordLatency(started: number): void {
  * if set, else to UPSTREAM, usually on the same connection), and the first
  * answer wins.
  */
-async function forward(wire: Uint8Array): Promise<UpstreamReply> {
+async function forward(
+  question: Question['raw'],
+  ecs: number[] | null,
+  flags?: QueryFlags
+): Promise<UpstreamReply> {
+  const wire = buildQuery(question, ecs, flags);
   const primary = new AbortController();
   let hedged: AbortController | undefined;
   const delay = Math.min(
@@ -169,13 +190,20 @@ async function forward(wire: Uint8Array): Promise<UpstreamReply> {
     Math.max(HEDGE_MIN_MS, 3 * latencyAverage)
   );
   const started = performance.now();
-  const preferred = post(UPSTREAM, wire, primary);
+  const preferred = post(UPSTREAM, wire, ecs, primary);
   let timer: ReturnType<typeof setTimeout> | null = null;
   const backup = new Promise<UpstreamReply>((resolve, reject) => {
-    timer = setTimeout(() => {
+    const retry = () => {
+      if (hedged) return;
       hedged = new AbortController();
-      post(UPSTREAM_BACKUP ?? UPSTREAM, wire, hedged).then(resolve, reject);
-    }, delay);
+      post(UPSTREAM_BACKUP ?? UPSTREAM, wire, ecs, hedged).then(
+        resolve,
+        reject
+      );
+    };
+    timer = setTimeout(retry, delay);
+    // Hedge a slow request, but retry a known failure immediately.
+    void preferred.catch(retry);
   });
   try {
     const reply = await Promise.any([preferred, backup]);
@@ -190,8 +218,10 @@ async function forward(wire: Uint8Array): Promise<UpstreamReply> {
     throw error;
   } finally {
     clearTimeout(timer);
-    primary.abort(); // Cancel the loser.
-    hedged?.abort();
+    if (hedged) {
+      primary.abort();
+      hedged.abort();
+    }
   }
 }
 
@@ -216,15 +246,15 @@ export function queryFlags(q: Question): QueryFlags {
  * hedged, so a slow upstream connection does not hold either of them back.
  */
 export async function queryUpstream(
-  question: number[],
+  question: Question['raw'],
   ecs: number[] | null,
   flags?: QueryFlags
 ): Promise<UpstreamReply> {
-  const preferred = forward(buildQuery(question, ecs ?? noSubnet(), flags));
+  const preferred = forward(question, ecs ?? noSubnet(), flags);
   if (!ecs) {
     return preferred;
   }
-  const fallback = forward(buildQuery(question, noSubnet(), flags));
+  const fallback = forward(question, noSubnet(), flags);
   void fallback.catch(() => {}); // Only read if the ECS answer is unusable.
   try {
     const reply = await preferred;

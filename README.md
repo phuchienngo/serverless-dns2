@@ -100,11 +100,15 @@ Blocked names get NXDOMAIN. The lists are part of the Worker bundle, so nothing 
 
 ## Latency
 
+Run `bun run bench` after `bun run build-lists` to measure `route()` locally with the bundled blocklist. Each case warms up for 2,000 requests and reports p50, p95 and p99 over the next 10,000. Both the upstream and the Cache API are mocked, so the numbers exclude network latency. Use the same files in `build/` for comparisons. For startup profiling, run `bunx wrangler check startup --outfile /tmp/dns-startup.cpuprofile`. A short profile can have too few samples for a reliable duration.
+
+- An HTTPS query can share the ECH probe's A lookup with another request for the same host, name, subnet and DNSSEC flags. The probe uses fresh memory hits and in-flight lookups. When it starts a lookup itself, it saves the A answer in memory only.
+- Requests sharing an upstream query also share its cache write. A late Cache API hit cannot replace a newer answer in memory.
 - Serve-stale: an expired answer (up to 6 h past its TTL) is returned at once with TTL 30 and renewed in the background.
 - The Cache API lookup and the upstream call run in parallel; the first answer wins and the upstream call always renews the cache.
 - Every upstream query (the ECS one and the one without) is hedged: it waits three times the recent average upstream latency, bounded to 15–50 ms. If the query is still pending,
   it sends a second request to `UPSTREAM_BACKUP` if set, or to `UPSTREAM` again, usually on the same connection.
-  The first answer wins.
+  A failed attempt triggers the retry immediately. The first valid answer wins.
 - These speed-ups cost the upstream extra queries (every cache miss in the isolate's memory asks it, a slow query is sent twice, and with ECS on every query is sent twice): see "Trade-offs" in `FEATURES.md`.
 - `Server-Timing` on `/resolve` and `/dns-query` reports how long it took to prepare the DNS answer (`first`), including any DNS64 or DDR lookups needed for it.
 

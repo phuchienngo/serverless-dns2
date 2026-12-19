@@ -113,8 +113,8 @@ function refuseQuestion(q: Question): number | null {
   if (NOTIMP_TYPES.has(q.type)) {
     return RCODE_NOTIMP;
   }
-  const [classHigh, classLow] = q.raw.slice(-2);
-  if (((classHigh << 8) | classLow) !== CLASS_IN) {
+  const raw = q.raw;
+  if (((raw[raw.length - 2] << 8) | raw[raw.length - 1]) !== CLASS_IN) {
     return RCODE_REFUSED; // The cache key has no class: serve IN only.
   }
   return null;

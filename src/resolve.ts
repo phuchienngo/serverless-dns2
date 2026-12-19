@@ -3,7 +3,13 @@
  * the upstream resolver. Shared by the `/dns-query` and `/resolve` endpoints.
  */
 
-import {lookupLocal, lookupShared, store, type Hit} from './cache.js';
+import {
+  lookupFreshLocal,
+  lookupLocal,
+  lookupShared,
+  store,
+  type Hit,
+} from './cache.js';
 import {blockReason, nxdomain, screen} from './blocking.js';
 import {
   EDE_NETWORK_ERROR,
@@ -16,6 +22,7 @@ import {
   TTL_FAILURE,
   TYPE_A,
   TYPE_AAAA,
+  TYPE_HTTPS,
 } from './constants.js';
 import {
   makeRecord,
@@ -123,7 +130,11 @@ export async function resolve(
   options: ResolveOptions
 ): Promise<Result> {
   const result = await resolveQuestion(q, options);
-  return {...result, body: await shape(q, result, options)};
+  const cookie = q.cookie
+    ? await cookieOption(q, options.ip, options.env.COOKIE_SECRET)
+    : null;
+  const body = shape(q, result, options, cookie);
+  return body === result.body ? result : {...result, body};
 }
 
 /**
@@ -158,12 +169,14 @@ function ecsEdit(
  * (an OPT record only if it sent one, ECS as it sent it, EDE for a stale
  * answer, a cookie, padding last so that the size is final).
  */
-async function shape(
+function shape(
   q: Question,
   result: Result,
-  options: ResolveOptions
-): Promise<Uint8Array> {
+  options: ResolveOptions,
+  cookie: number[] | null
+): Uint8Array {
   const body = copyRd(result.body, q.rd);
+  if (!body[10] && !body[11]) return body; // No additional records to edit.
   if (!q.edns) {
     // The upstream always sends an OPT record; a client that sent none must
     // not get one (RFC 6891).
@@ -175,7 +188,6 @@ async function shape(
       rcodeOf(body) === RCODE_NXDOMAIN ? EDE_STALE_NXDOMAIN : EDE_STALE_ANSWER;
     added.push(edeOption(code, ''));
   }
-  const cookie = await cookieOption(q, options.ip, options.env.COOKIE_SECRET);
   if (cookie) {
     added.push(cookie);
   }
@@ -216,56 +228,77 @@ async function resolveQuestion(
 }
 
 /**
+ * ECH needs an ordinary A lookup with default DNSSEC flags. Share a fresh
+ * entry or a query in flight, but never infer Cloudflare hosting from stale
+ * data. A speculative probe by itself only populates memory.
+ */
+async function probeAddress(
+  https: Question,
+  ecs: number[] | null,
+  options: ResolveOptions
+): Promise<Result> {
+  // Preserve label boundaries and non-ASCII bytes in wire questions.
+  const raw = https.raw.slice();
+  raw[raw.length - 3] = TYPE_A; // HTTPS and A both have a zero high byte.
+  const q = {...https, type: TYPE_A, raw, cd: false, ad: false};
+  const key = cacheKey(options.host, q, ecs);
+  return (
+    lookupFreshLocal(key, q)?.() ??
+    fetchFresh(key, q, ecs, {...options, cache: undefined})
+  );
+}
+
+/** Only the owner of a query in flight writes its answer to the caches. */
+function fetchFresh(
+  key: string,
+  q: Question,
+  ecs: number[] | null,
+  options: ResolveOptions
+): Promise<Result> {
+  const {cache, waitUntil} = options;
+  return coalesce(
+    key,
+    q,
+    async () => {
+      const upstream = askUpstream(q, ecs, queryFlags(q));
+      const probe =
+        q.type === TYPE_HTTPS
+          ? startEchProbe(q, () => probeAddress(q, ecs, options), waitUntil)
+          : null;
+      const answer = await upstream;
+      const result = probe ? await addEch(answer, q, probe) : answer;
+      store(cache, key, result, waitUntil);
+      return result;
+    },
+    waitUntil
+  );
+}
+
+/**
  * Answers a question that is neither special nor blocked: local rules, then
  * the caches and the upstream resolver.
  */
 async function answer(q: Question, options: ResolveOptions): Promise<Result> {
-  const {host, cache, waitUntil} = options;
-  const flags = queryFlags(q);
-
   const typed = typeAnswer(q);
-  if (typed) {
-    return typed;
-  }
+  if (typed) return typed;
 
   const ecs = ecsOf(options);
-
-  const key = cacheKey(host, q, ecs);
-  const fetchFresh = async () => {
-    const result = await coalesce(
-      key,
-      q,
-      async () => {
-        const probe = startEchProbe(q, ecs, waitUntil);
-        return addEch(await askUpstream(q, ecs, flags), q, probe);
-      },
-      waitUntil
-    );
-    store(cache, key, result, waitUntil);
-    return result;
-  };
-  const refreshInBackground = () => {
-    // A failed refresh leaves the old entry to be served; nobody waits for it.
-    const refreshing = fetchFresh().catch(() => {});
-    waitUntil?.(refreshing);
-  };
-
-  // 1. Memory: instant. A stale or expiring answer is served at once and
-  //    renewed in the background.
+  const key = cacheKey(options.host, q, ecs);
   const local = lookupLocal(key, q);
+  if (local && !local.refresh) return local.result;
+
+  const fetching = fetchFresh(key, q, ecs, options);
   if (local) {
-    if (local.refresh) {
-      refreshInBackground();
-    }
+    // Serve stale or expiring data immediately. A failure leaves it intact.
+    const refreshing = fetching.catch(() => {});
+    options.waitUntil?.(refreshing);
     return local.result;
   }
 
-  // 2. The Cache API and the upstream resolver race: whichever answers first
-  //    wins (reading the Cache API can take longer than asking the upstream).
-  //    The upstream call always finishes, so it renews the cache either way.
-  const fetching = fetchFresh();
-  waitUntil?.(fetching.catch(() => {})); // Failure is handled where it is awaited.
-  const shared = lookupShared(cache, key, q).catch(() => null); // A miss.
+  // Race the Cache API against upstream. coalesce keeps its owner's task
+  // alive through the cache write even when a shared hit wins.
+  if (!options.cache) return fetching;
+  const shared = lookupShared(options.cache, key, q).catch(() => null);
   return firstAnswer(shared, fetching);
 }
 

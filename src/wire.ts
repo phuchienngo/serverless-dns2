@@ -265,13 +265,14 @@ export function readOptions(
  * @throws If the records of the message do not parse.
  */
 export function optOptions(
-  msg: Uint8Array
+  msg: Uint8Array,
+  records = readRecords(msg)
 ): Array<{code: number; data: Uint8Array}> {
+  const opt = records.find(
+    r => r.section === 'additional' && r.type === TYPE_OPT
+  );
+  if (!opt?.length) return [];
   const view = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
-  const [opt] = optRecords(msg);
-  if (!opt) {
-    return [];
-  }
   return readOptions(view, opt).options.map(o => ({
     code: o.code,
     data: msg.subarray(o.start + 4, o.end),
