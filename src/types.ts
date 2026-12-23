@@ -38,6 +38,9 @@ export interface Result {
   hit?: boolean;
   stale?: boolean;
   blocked?: true;
+  blockReason?: string;
+  /** Validated ECS scope on an upstream answer or a scoped memory hit. */
+  scope?: number;
 }
 
 export interface Env {
@@ -53,7 +56,15 @@ export interface Context {
   waitUntil?: (promise: Promise<unknown>) => void;
 }
 
+/** Per-request only. Never stored in shared results or the Cache API. */
+export interface Diagnostics {
+  cache:
+    'none' | 'memory' | 'shared' | 'miss' | 'coalesced' | 'failure' | 'scope';
+  hedged: boolean;
+}
+
 export interface ResolveOptions extends Context {
+  debug?: Diagnostics;
   host: string;
   /**
    * Overrides the subnet derived from `ip`; null sends none. An option with

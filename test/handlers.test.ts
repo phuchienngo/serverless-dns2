@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import {afterEach, beforeEach, describe, test} from 'node:test';
+import {UPSTREAM} from '../src/config.js';
 import {RCODE_BADVERS, RCODE_FORMERR} from '../src/constants.js';
 import {handle, handleJson, route} from '../src/handlers.js';
 import {
@@ -556,5 +557,54 @@ describe('the DNS profile page', () => {
     } finally {
       resetCloudflareRanges();
     }
+  });
+});
+
+describe('opt-in DNS diagnostics', () => {
+  async function inspect(name: string, extra = '') {
+    const response = await get(
+      '/resolve?debug=1&name=' + name + extra,
+      handleJson
+    );
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    return ((await response.json()) as {Debug: Record<string, unknown>}).Debug;
+  }
+  test('diagnostics are per-request and preserve ordinary cached JSON and DNS wire', async () => {
+    const name = fresh();
+    const first = await inspect(name);
+    assert.equal(first.cache, 'miss');
+    assert.equal(first.hedged, false);
+    assert.equal(first.blocked, false);
+    assert.equal(first.stale, false);
+    assert.equal(typeof first.latency_ms, 'number');
+    assert.equal(first.upstream, new URL(UPSTREAM).host);
+    assert.equal((await inspect(name)).cache, 'memory');
+    assert.equal((await inspect('localhost')).cache, 'none');
+    for (const suffix of ['', '&debug=0']) {
+      const plain = await get('/resolve?name=' + name + suffix, handleJson);
+      assert.ok(!('Debug' in ((await plain.json()) as object)));
+    }
+    const wire = await get(
+      '/resolve?name=' + name + '&debug=1&ct=application/dns-message',
+      handleJson
+    );
+    assert.equal(parseMsg(new Uint8Array(await wire.arrayBuffer())).rcode, 0);
+    assert.equal(upstream.calls.length, 1);
+  });
+  test('reports an actual hedge and the screening reason', async () => {
+    upstream.restore();
+    let n = 0;
+    upstream = mockUpstream(async q => {
+      if (++n === 1) await new Promise(done => setTimeout(done, 45));
+      return makeResponse({
+        qname: q.question[0].name,
+        qtype: T.A,
+        answer: [{type: T.A, ttl: 60, rdata: ip4('192.168.0.1')}],
+      });
+    });
+    const info = await inspect(fresh());
+    assert.equal(info.hedged, true);
+    assert.equal(info.blocked, true);
+    assert.equal(info.reason, 'dns rebinding');
   });
 });

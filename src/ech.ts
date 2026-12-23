@@ -7,7 +7,7 @@
  * when there was none.
  */
 
-import {ECH_FRONT_DOMAIN} from './config.js';
+import {ECH_FRONT_DOMAIN, ECH_WAIT_MS} from './config.js';
 import {getCloudflareRanges} from './cloudflare-ips.js';
 import {
   ALPN_HTTP,
@@ -21,6 +21,7 @@ import {
 import {FLAG_AD, encodeName, parseAnswers, rcodeOf, u16} from './wire.js';
 import {makeRecord, respond} from './response.js';
 import {inBlocks, type Ipv4Block} from './ipv4.js';
+import {waitAtMost} from './wait.js';
 import {Loaded} from './loaded.js';
 import {describeError, logEvent} from './log.js';
 import {
@@ -158,42 +159,13 @@ function addToServices(
   return {body: changed, ttl: result.ttl};
 }
 
-/**
- * @return The answer with ECH added, or null if it needs none or the name is
- *     not served by Cloudflare. The IPv4 hints of the answer, if it has any,
- *     tell whether the name is on Cloudflare; otherwise the probe's A query
- *     does.
- */
-async function withEch(
-  result: Result,
-  q: Question,
-  probe: EchProbe
-): Promise<Result | null> {
-  const {body} = result;
-  const records = parseAnswers(body).filter(r => r.type === TYPE_HTTPS);
-  if (records.some(r => svcParam(body, r, SVCPARAM_ECH))) {
-    return null; // Already has ECH.
-  }
-  // AliasMode records have no parameters to add the key to.
-  const services = records.filter(r => !isAliasMode(body, r));
-  if (records.length && !services.length) {
-    return null;
-  }
-  // When the key is unavailable, an A lookup cannot affect the reply.
-  // Conversely, a non-Cloudflare answer need not wait for the key.
-  const onCloudflare =
-    hintedCloudflare(body, records, probe.ranges) ??
-    (await Promise.race([
-      probe.cloudflare,
-      probe.config.then(key => (key ? probe.cloudflare : false)),
-    ]));
-  const config = onCloudflare ? await probe.config : null;
-  if (!config) {
-    return null;
-  }
-  return services.length
-    ? addToServices(result, services, config)
-    : synthesizeHttps(q, config);
+/** Either missing prerequisite can rule out ECH before the other settles. */
+async function keyForSite(probe: EchProbe): Promise<Uint8Array | null> {
+  const onCloudflare = await Promise.race([
+    probe.cloudflare,
+    probe.config.then(key => (key ? probe.cloudflare : false)),
+  ]);
+  return onCloudflare ? probe.config : null;
 }
 
 /**
@@ -201,17 +173,35 @@ async function withEch(
  * by Cloudflare: to the records the upstream sent, or, when it sent no HTTPS
  * record, as a new one. Returns `result` unchanged otherwise. ECH is best
  * effort: a failure is logged and the answer is kept as it is.
+ * A deadline returns null so the caller can send the original without
+ * caching an incomplete probe. The A and key loads keep running.
  */
 export async function addEch(
   result: Result,
   q: Question,
   probe: EchProbe | null
-): Promise<Result> {
+): Promise<Result | null> {
   if (!probe || rcodeOf(result.body) !== RCODE_NOERROR) {
     return result;
   }
   try {
-    return (await withEch(result, q, probe)) ?? result;
+    const {body} = result;
+    const records = parseAnswers(body).filter(r => r.type === TYPE_HTTPS);
+    if (records.some(r => svcParam(body, r, SVCPARAM_ECH))) return result;
+    const services = records.filter(r => !isAliasMode(body, r));
+    if (records.length && !services.length) return result;
+    const hinted = hintedCloudflare(body, records, probe.ranges);
+    if (hinted === false) return result;
+    const config = await waitAtMost(
+      hinted ? probe.config : keyForSite(probe),
+      ECH_WAIT_MS,
+      undefined
+    );
+    if (config === undefined) return null;
+    if (!config) return result;
+    return services.length
+      ? addToServices(result, services, config)
+      : synthesizeHttps(q, config);
   } catch (error) {
     const cause = describeError(error);
     logEvent(

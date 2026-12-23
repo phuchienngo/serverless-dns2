@@ -4,7 +4,7 @@
  * https://developers.google.com/speed/public-dns/docs/doh
  */
 
-import {MAX_DNS_PARAM, MAX_QUERY} from './config.js';
+import {MAX_DNS_PARAM, MAX_QUERY, UPSTREAM} from './config.js';
 import {RECORD_TYPES, TTL_UNCACHED, TYPE_NAPTR, TYPE_PTR} from './constants.js';
 import {makeQuestion, MultipleQuestionsError, parseQuestion} from './query.js';
 import {clientEcs, parseEcsParam, reverseName} from './ecs.js';
@@ -13,7 +13,13 @@ import {describeError, logEvent} from './log.js';
 import {formErrorHeader} from './response.js';
 import {rangesResponse} from './profile.js';
 import {resolve, upstreamFailure} from './resolve.js';
-import type {Context, Question, ResolveOptions, Result} from './types.js';
+import type {
+  Context,
+  Diagnostics,
+  Question,
+  ResolveOptions,
+  Result,
+} from './types.js';
 
 /** @return The name of a record type (`AAAA`), or its number if unknown. */
 function typeName(type: number): string {
@@ -245,10 +251,14 @@ export async function handleJson(
     cd: flag(params, 'cd'),
   });
 
+  const wire = params.get('ct') === 'application/dns-message';
+  if (!wire && params.get('debug') === '1') {
+    options.debug = {cache: 'none', hedged: false};
+  }
   const {result, first} = await resolveOrFail(question, options);
-  return params.get('ct') === 'application/dns-message'
+  return wire
     ? wireResponse(result, first)
-    : jsonResponse(question, result, first);
+    : jsonResponse(question, result, first, options.debug);
 }
 
 /**
@@ -279,7 +289,8 @@ export function readable(
 function jsonResponse(
   question: Question,
   answer: Result,
-  first: number
+  first: number,
+  debug?: Diagnostics
 ): Response {
   const {json, result} = readable(question, answer);
   const headers = responseHeaders(
@@ -287,6 +298,19 @@ function jsonResponse(
     result,
     first
   );
+  if (debug) {
+    headers['cache-control'] = 'private, no-store';
+    const Debug = {
+      cache: debug.cache,
+      upstream: new URL(UPSTREAM).host,
+      latency_ms: Number(first.toFixed(1)),
+      hedged: debug.hedged,
+      blocked: !!answer.blocked,
+      reason: answer.blockReason,
+      stale: !!answer.stale,
+    };
+    return new Response(JSON.stringify({...json, Debug}), {headers});
+  }
   return new Response(JSON.stringify(json), {headers});
 }
 

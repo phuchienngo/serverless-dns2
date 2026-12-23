@@ -119,10 +119,10 @@ const hangs = (signal: AbortSignal) =>
   new Promise<Response>((_, reject) =>
     signal.addEventListener('abort', () => reject(new Error('aborted')))
   );
-const servfail = {rcode: RCODE.SERVFAIL, ede: EDE_NETWORK_ERROR, cached: false};
+const servfail = {rcode: RCODE.SERVFAIL, ede: EDE_NETWORK_ERROR, cached: true};
 
 const table: [string, Behavior, Expected][] = [
-  // The upstream cannot be used: SERVFAIL with EDE 23, TTL kept short, not cached.
+  // The upstream cannot be used: SERVFAIL with EDE 23, a short backoff.
   ['HTTP 500', httpError(500), servfail],
   ['HTTP 502', httpError(502), servfail],
   ['HTTP 429', httpError(429), servfail],
@@ -211,7 +211,7 @@ const table: [string, Behavior, Expected][] = [
   [
     'SERVFAIL',
     withRcode(RCODE.SERVFAIL),
-    {rcode: RCODE.SERVFAIL, cached: false},
+    {rcode: RCODE.SERVFAIL, cached: true},
   ],
   ['REFUSED', withRcode(RCODE.REFUSED), {rcode: RCODE.REFUSED, cached: false}],
   ['NOTIMP', withRcode(RCODE.NOTIMP), {rcode: RCODE.NOTIMP, cached: false}],
@@ -279,14 +279,90 @@ describe('the upstream resolver misbehaves', () => {
     });
   }
 
-  test('a failure is not remembered: the next query is answered once the upstream is back', async () => {
+  test('a network failure is retried after one second and preserves the current question', async () => {
     const name = fresh();
     useUpstream(httpError(503));
     assert.equal((await ask(name)).msg.rcode, RCODE.SERVFAIL);
     useUpstream(ok);
+    const retry = await ask(name.toUpperCase(), {id: 987, rd: false});
+    assert.equal(retry.msg.id, 987);
+    assert.equal(retry.msg.question[0].name, name.toUpperCase() + '.');
+    assert.equal(retry.body[2] & 1, 0);
+    assert.deepEqual(edeCodes(retry.msg), [EDE_NETWORK_ERROR]);
+    assert.equal(calls, 0);
+    testClock.tick(1000);
     const next = await ask(name);
     assert.equal(next.msg.rcode, RCODE.NOERROR);
     assert.equal(next.msg.answer.length, 1);
+  });
+
+  test('backoff doubles to 8 seconds, isolates flags and resets on recovery', async () => {
+    testClock.set(1800000000000);
+    const name = fresh();
+    useUpstream(withRcode(RCODE.SERVFAIL));
+    for (const seconds of [1, 2, 4, 8, 8]) {
+      const before = calls;
+      assert.equal((await ask(name)).msg.rcode, 2);
+      testClock.tick(seconds * 1000 - 1);
+      assert.equal((await ask(name)).msg.rcode, 2);
+      assert.equal(calls, before + 1);
+      testClock.tick(1);
+    }
+    useUpstream(ok);
+    assert.equal((await ask(name, {cd: true})).msg.rcode, 0);
+    assert.equal((await ask(name)).msg.rcode, 0);
+    assert.equal(calls, 2);
+  });
+
+  for (const success of [RCODE.NOERROR, RCODE.NXDOMAIN]) {
+    test(`an in-flight primary can beat a hedge's SERVFAIL with rcode ${success}`, async () => {
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => {
+        finish = resolve;
+      });
+      useUpstream(async (i, q) => {
+        if (i === 0) {
+          await pending;
+          return new Response(answer(q, {rcode: success, answer: []}));
+        }
+        setTimeout(finish, 1);
+        return new Response(answer(q, {rcode: RCODE.SERVFAIL, answer: []}));
+      });
+      assert.equal((await ask(fresh())).msg.rcode, success);
+      assert.equal(calls, 2);
+    });
+  }
+
+  test('a primary SERVFAIL gives its running hedge a chance', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    useUpstream(async (i, q) => {
+      if (!i) {
+        await pending;
+        return new Response(answer(q, {rcode: RCODE.SERVFAIL, answer: []}));
+      }
+      release();
+      await new Promise(resolve => setTimeout(resolve, 1));
+      return new Response(answer(q));
+    });
+    assert.equal((await ask(fresh())).msg.rcode, RCODE.NOERROR);
+    assert.equal(calls, 2);
+  });
+
+  test('a stalled peer is aborted shortly after a hedge returns SERVFAIL', async () => {
+    let primary!: AbortSignal;
+    useUpstream((i, q, _, signal) => {
+      if (i)
+        return new Response(answer(q, {rcode: RCODE.SERVFAIL, answer: []}));
+      primary = signal;
+      return hangs(signal);
+    });
+    const started = performance.now();
+    assert.equal((await ask(fresh())).msg.rcode, RCODE.SERVFAIL);
+    assert.ok(primary.aborted);
+    assert.ok(performance.now() - started < 300);
   });
 
   test('a client without EDNS gets the failure without an OPT record', async () => {
@@ -543,4 +619,19 @@ describe('the JSON API when the upstream fails', () => {
     };
     assert.equal(body.Status, RCODE.REFUSED);
   });
+});
+
+test('a non-SERVFAIL DNS response clears the previous failure delay', async () => {
+  const name = fresh();
+  testClock.set(1800000000000);
+  useUpstream(withRcode(RCODE.SERVFAIL));
+  await ask(name);
+  testClock.tick(1000);
+  useUpstream(withRcode(RCODE.REFUSED));
+  assert.equal((await ask(name)).msg.rcode, RCODE.REFUSED);
+  useUpstream(withRcode(RCODE.SERVFAIL));
+  await ask(name);
+  testClock.tick(1000);
+  useUpstream(ok);
+  assert.equal((await ask(name)).msg.rcode, 0);
 });

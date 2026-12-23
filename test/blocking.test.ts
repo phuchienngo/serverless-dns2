@@ -10,6 +10,7 @@ import {loadBlocklist} from '../src/blocklist.js';
 import {buildBlockset} from '../scripts/blocklist-lib.js';
 import {parseQuestion} from '../src/query.js';
 import {resolve} from '../src/resolve.js';
+import {handleJson} from '../src/handlers.js';
 import {
   T,
   ip4,
@@ -232,4 +233,31 @@ describe('DNS rebinding', () => {
     await ask('rebind-cached.example.org');
     assert.ok(isBlockedAnswer(await ask('rebind-cached.example.org')));
   });
+});
+
+test('only diagnostic JSON exposes the local cause of blocking', async () => {
+  for (const [name, reason] of [
+    ['ads.listed.com', 'blocklist'],
+    ['telemetry.example.com', 'regex rule'],
+    [
+      'cloak-debug.example.com',
+      'CNAME target x.tracker.example.net is blocked',
+    ],
+    ['rebind-debug.example.com', 'dns rebinding'],
+  ]) {
+    const url = 'https://dns.test/resolve?name=' + name;
+    const response = await handleJson(new Request(url + '&debug=1'), {
+      env: {},
+      ip: null,
+    });
+    const info = (await response.json()) as {
+      Status: number;
+      Debug: {reason: string; blocked: boolean};
+    };
+    assert.equal(info.Status, 3);
+    assert.equal(info.Debug.blocked, true);
+    assert.equal(info.Debug.reason, reason);
+    const normal = await handleJson(new Request(url), {env: {}, ip: null});
+    assert.ok(!('Debug' in ((await normal.json()) as object)));
+  }
 });

@@ -48,6 +48,8 @@ export const STALE_TTL = 30;
 export const HEDGE_MIN_MS = 3;
 export const HEDGE_MAX_MS = 8;
 export const FALLBACK_HEDGE_MS = 50;
+/** Extra wait for a successful peer when a running hedge races SERVFAIL. */
+export const SERVFAIL_HEDGE_WAIT_MS = 12;
 
 /**
  * How long a request waits for work that another request started (the same
@@ -92,6 +94,8 @@ export const BLOCK_ANY = true;
 
 /** Name whose HTTPS record carries Cloudflare's shared ECH key. */
 export const ECH_FRONT_DOMAIN = 'cloudflare-ech.com';
+/** Maximum extra wait after an upstream HTTPS answer is available. */
+export const ECH_WAIT_MS = 8;
 
 /**
  * Build time: the domain asked for at addresses in Cloudflare's published
@@ -180,3 +184,7 @@ export const CNAME_UNCLOAK = true;
 
 /** Cloudflare's published IPv4 ranges, which `bun run build-lists` downloads (see cloudflare-ips.ts). */
 export const CLOUDFLARE_IPS_URL = 'https://www.cloudflare.com/ips-v4';
+
+/** Per-question failure backoff in isolate memory (RFC 9520). */
+export const FAILURE_MIN_MS = 1000;
+export const FAILURE_MAX_MS = 8000;

@@ -22,6 +22,7 @@ export function nxdomain(q: Question, reason: string): Result {
     }),
     ttl: TTL_BLOCKED,
     blocked: true,
+    blockReason: reason,
   };
 }
 

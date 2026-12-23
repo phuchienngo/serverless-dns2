@@ -5,6 +5,8 @@
  */
 
 import {
+  FAILURE_MAX_MS,
+  FAILURE_MIN_MS,
   LOCAL_CACHE_SIZE,
   MIN_CACHE_TTL,
   REFRESH_EARLY_MS,
@@ -30,6 +32,60 @@ interface Entry {
   ttl: number;
   /** Byte offsets of TTL fields, recorded on the first hit. */
   ttlOffsets?: number[];
+  network?: {group: string; ecs: number[]; bits: number; ttl: number};
+}
+
+// Only entries still in the LRU can be shared. Cap scans for a popular name.
+const networks = new Map<string, Set<Entry>>();
+
+function unindex(entry?: Entry): void {
+  if (!entry?.network) return;
+  const {group} = entry.network;
+  const entries = networks.get(group);
+  entries?.delete(entry);
+  if (!entries?.size) networks.delete(group);
+}
+
+function covers(
+  ecs: number[],
+  {bits, ecs: source}: NonNullable<Entry['network']>
+): boolean {
+  if (!bits) return true;
+  if (ecs[5] !== source[5] || ecs[6] < bits) return false;
+  for (let i = 8, left = bits; left > 0; i++, left -= 8) {
+    if ((ecs[i] ^ source[i]) >>> Math.max(0, 8 - left)) return false;
+  }
+  return true;
+}
+
+/** RFC 7871 §7.3. Prefer the longest verified prefix, never share stale data. */
+export function lookupScoped(
+  group: string,
+  ecs: number[],
+  q: Question,
+  exact?: Entry
+): Hit | null {
+  const entries = networks.get(group);
+  if (!entries || !ecs[6]) return null;
+  const now = Date.now();
+  let best: Entry | undefined;
+  for (const entry of entries) {
+    const net = entry.network!;
+    if (now >= entry.storedAt + net.ttl * 1000) continue;
+    if (
+      covers(ecs, net) &&
+      (!best ||
+        net.bits > best.network!.bits ||
+        (net.bits === best.network!.bits && entry.storedAt >= best.storedAt))
+    ) {
+      best = entry;
+    }
+  }
+  if (!best || best === exact) return null;
+  // The local minimum TTL applies only to the originating subnet.
+  const hit = serve(best, q, now, 'fresh', best.network!.ttl);
+  if (hit) hit.result.scope = best.network!.bits;
+  return hit;
 }
 
 /** Least-recently-used cache backed by a Map (which keeps insert order). */
@@ -49,14 +105,25 @@ class LruCache {
 
   clear(): void {
     this.entries.clear();
+    networks.clear();
   }
 
   put(key: string, entry: Entry): void {
+    unindex(this.entries.get(key));
     this.entries.delete(key);
     this.entries.set(key, entry);
+    if (entry.network) {
+      const {group} = entry.network;
+      const entries = networks.get(group) ?? new Set<Entry>();
+      if (entries.size < 16) {
+        entries.add(entry);
+        networks.set(group, entries);
+      }
+    }
     if (this.entries.size > this.capacity) {
       const oldest = this.entries.keys().next();
       if (!oldest.done) {
+        unindex(this.entries.get(oldest.value));
         this.entries.delete(oldest.value);
       }
     }
@@ -71,6 +138,37 @@ const reads = new WeakMap<Flight<Result>, Flight<Entry | null>>();
 /** Empties the memory cache (for tests). */
 export function resetCache(): void {
   localCache.clear();
+  failures.clear();
+}
+
+// RFC 9520. Failures never displace good (including stale) answers or
+// enter the Cache API. Remember only the cause, never another client's wire.
+type Failure = 'network' | 'servfail';
+const failures = new Map<
+  string,
+  {until: number; delay: number; cause: Failure}
+>();
+
+export function recordFailure(key: string, cause: Failure): void {
+  const now = Date.now();
+  const last = failures.get(key);
+  const delay =
+    last && now - last.until < FAILURE_MAX_MS
+      ? Math.min(last.delay * 2, FAILURE_MAX_MS)
+      : FAILURE_MIN_MS;
+  failures.delete(key);
+  if (failures.size >= 512) failures.delete(failures.keys().next().value!);
+  failures.set(key, {until: now + delay, delay, cause});
+}
+
+export function forgetFailure(key: string): void {
+  failures.delete(key);
+}
+
+export function failedRecently(key: string): Failure | undefined {
+  const entry = failures.get(key);
+  if (entry && entry.until > Date.now()) return entry.cause;
+  return undefined;
 }
 
 /** A cached answer for a question; `refresh` asks the caller to renew it. */
@@ -109,7 +207,8 @@ function serve(
   entry: Entry,
   q: Question,
   now: number,
-  freshness = classify(entry, now)
+  freshness = classify(entry, now),
+  ttl = entry.ttl
 ): Hit | null {
   if (
     freshness === 'expired' ||
@@ -121,10 +220,7 @@ function serve(
   const remaining =
     freshness === 'stale'
       ? STALE_TTL
-      : Math.max(
-          1,
-          Math.ceil((entry.storedAt + entry.ttl * 1000 - now) / 1000)
-        );
+      : Math.max(1, Math.ceil((entry.storedAt + ttl * 1000 - now) / 1000));
   const view = new DataView(body.buffer);
   view.setUint16(0, q.id);
   body.set(q.raw, HEADER_BYTES); // Same length as stored; restores the client's case.
@@ -150,9 +246,24 @@ function serve(
 /**
  * Looks an answer up in the isolate's memory (instant).
  */
-export function lookupLocal(key: string, q: Question): Hit | null {
+export function lookupLocal(
+  key: string,
+  q: Question,
+  ecs?: number[] | null
+): Hit | null {
   const entry = localCache.get(key);
-  return entry ? serve(entry, q, Date.now()) : null;
+  if (!entry) return null;
+  // An exact query key may itself carry a global response. A more specific
+  // entry can arrive later from a concurrent lookup for another subnet.
+  if (
+    ecs &&
+    entry.network &&
+    (networks.get(entry.network.group)?.size ?? 0) > 1
+  ) {
+    const preferred = lookupScoped(entry.network.group, ecs, q, entry);
+    if (preferred) return preferred;
+  }
+  return serve(entry, q, Date.now());
 }
 
 /** Checks freshness once and defers preparing the answer until it is used. */
@@ -229,8 +340,10 @@ export async function lookupShared(
 export function store(
   cache: Cache | undefined,
   key: string,
-  {body, ttl}: Result,
-  waitUntil?: (promise: Promise<unknown>) => void
+  {body, ttl, scope}: Result,
+  waitUntil?: (promise: Promise<unknown>) => void,
+  group?: string,
+  ecs?: number[] | null
 ): void {
   const rcode = rcodeOf(body);
   if (
@@ -241,11 +354,23 @@ export function store(
     return;
   }
 
-  const entry = {
+  const entry: Entry = {
     body,
     storedAt: Date.now(),
     ttl: Math.max(ttl, MIN_CACHE_TTL),
   };
+  if (
+    group &&
+    ecs &&
+    ecs[6] &&
+    scope !== undefined &&
+    scope < ecs[6] &&
+    ttl > 0 &&
+    rcode === RCODE_NOERROR &&
+    (body[6] || body[7])
+  ) {
+    entry.network = {group, ecs, bits: scope, ttl};
+  }
   localCache.put(key, entry);
   if (!cache) {
     return;

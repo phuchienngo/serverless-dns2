@@ -5,6 +5,8 @@
   (`/dns-query?name=...` also returns JSON.)
 - `/apple` — a page that makes an Apple DNS profile (see below); `/cloudflare-ips.json` — the Cloudflare ranges it measures.
 
+For request diagnostics, try `/resolve?name=example.org&type=A&debug=1`. The JSON-only `Debug` object reports the configured upstream host, DNS resolution time in ms, whether this request launched a hedge, blocking and its reason, and whether the answer was stale. The cache field can be `none` (local handling), `miss`, `coalesced`, `memory`, `scope` (another subnet), `shared` (Cache API), or `failure`. A shared hit can race an upstream request. Debug responses use `private, no-store`. Ordinary JSON and binary responses omit diagnostics.
+
 Config: the only secret is the optional `COOKIE_SECRET` (see DNS Cookies below). The upstream DoH URL (`UPSTREAM`, optional `UPSTREAM_BACKUP`) and the other knobs are in `src/config.ts`.
 
 Workers Static Assets serves `public/apple.html` at `/apple`. The Worker routes `/dns-query` and `/resolve` to their handlers and `/cloudflare-ips.json` to `src/profile.ts`. Unknown paths return HTTP 404. `bun run build-lists` writes the lists to `build/` for bundling into the Worker.
@@ -31,7 +33,8 @@ then set `dns_ddr_version 1` and `networkmonitor_async_privdns_resolution 1` via
 - Padding (RFC 8467): a query with an EDNS Padding option gets its response padded to a multiple of 468 bytes. Stale
   answers carry EDE 3 (RFC 8767). `localhost` and `*.localhost` answer 127.0.0.1 / ::1 (RFC 6761), `ANY` gets a minimal
   HINFO (RFC 8482), non-QUERY opcodes get NOTIMP and EDNS versions above 0 get BADVERS. RD and the opcode are echoed.
-- When the upstream fails (HTTP error, no connection, a body that is not a DNS message, or a reply with another id or question) the client gets SERVFAIL with EDE 23, which is not cached. An expired answer still in the cache is served at once instead, whatever the upstream does. Other rcodes of the upstream are passed on, and only NOERROR and NXDOMAIN are cached.
+- The memory cache can reuse a positive answer across subnets when the upstream echoes a nonzero ECS source with a shorter scope ([RFC 7871 §7.3](https://www.rfc-editor.org/rfc/rfc7871#section-7.3)). It prefers the longest matching prefix. A verified scope of zero covers other located clients. A request with source prefix zero, a fallback, or an answer without an ECS echo never populates this index. Cross-subnet reuse ends at the original TTL. The Cache API still uses exact keys.
+- Transport errors and malformed upstream responses produce SERVFAIL with EDE 23. For DNS SERVFAIL or exhausted transport attempts, an isolate pauses retries for the exact question, subnet and DNSSEC flags for 1, 2, 4 and then 8 seconds on consecutive failures ([RFC 9520](https://www.rfc-editor.org/rfc/rfc9520)). This separate, bounded memory cache holds only the cause and retry timing. Fresh or usable stale answers take priority. The Cache API only stores NOERROR and NXDOMAIN.
 - Best-effort ECH: for Cloudflare-hosted names the HTTPS answer gets Cloudflare's shared `ech` key (`src/ech.ts`), added to the record the upstream sent (hints and the rest stay) or, if it sent none, as a new one; the Cloudflare IPv4 ranges it uses to recognise those names are downloaded from https://www.cloudflare.com/ips-v4 by `bun run build-lists` (the build fails if that fails), so the daily rebuild keeps them current. Not done for queries with DO, as the changed record would carry no signature.
 
 ## Standards extras
@@ -103,7 +106,7 @@ Blocked names get NXDOMAIN. The lists are part of the Worker bundle, so nothing 
 Run `bun run bench` after `bun run build-lists` to measure `route()` locally with the bundled blocklist. Each case warms up for 2,000 requests and reports p50, p95 and p99 over the next 10,000. Both the upstream and the Cache API are mocked, so the numbers exclude network latency. Use the same files in `build/` for comparisons. For startup profiling, run `bunx wrangler check startup --outfile /tmp/dns-startup.cpuprofile`. A short profile can have too few samples for a reliable duration.
 
 - An HTTPS query can share the ECH probe's A lookup with another request for the same host, name, subnet and DNSSEC flags. The probe uses fresh memory hits and in-flight lookups. When it starts a lookup itself, it saves the A answer in memory only.
-- An HTTPS response can finish without waiting for the A probe when the ECH key is unavailable.
+- An HTTPS response waits at most `ECH_WAIT_MS` (8 ms) for optional ECH work after the upstream answer arrives. On timeout the original answer goes to the client, the Worker skips that cache write, and the A and key lookups can finish in the background.
 - Concurrent misses in one isolate share the Cache API read and upstream lookup. After 50 ms, one waiter takes over a stalled lookup. Subsequent waiters back off and share that replacement. Only the current owner can initiate cache writes. Each client gets its own DNS ID, case and EDNS options.
 - Serve-stale: an expired answer (up to 6 h past its TTL) is returned at once with TTL 30 and renewed in the background.
 - The Cache API lookup and upstream call run in parallel. On DNS SERVFAIL, the Worker allows up to 15 ms for an outstanding cache hit.
@@ -111,8 +114,8 @@ Run `bun run bench` after `bun run build-lists` to measure `route()` locally wit
 - The isolate remembers up to 2,048 name decisions, shared across record types and cleared when the rules change. Each answer still goes through the rebinding and CNAME checks.
 - Preferred upstream queries wait half the recent average latency, bounded to 3–8 ms. A speculative fallback without a subnet waits 50 ms. If the query is still pending,
   it sends a second request to `UPSTREAM_BACKUP` if set, or to `UPSTREAM` again, usually on the same connection.
-  A failed attempt triggers the retry immediately. The first valid answer wins.
-- These speed-ups cost the upstream extra queries (every cache miss in the isolate's memory asks it, a slow query is sent twice, and with ECS on every query is sent twice): see "Trade-offs" in `FEATURES.md`.
+  A failed transport triggers the retry immediately. If a DNS SERVFAIL arrives while another attempt is running, the Worker allows the peer up to `SERVFAIL_HEDGE_WAIT_MS` (12 ms) to return NOERROR or NXDOMAIN. This does not start a third attempt.
+- These speed-ups cost the upstream extra queries (a memory miss normally asks it, a slow query is sent twice, and with ECS on every query is sent twice): see "Trade-offs" in `FEATURES.md`.
 - `Server-Timing` on `/resolve` and `/dns-query` reports how long it took to prepare the DNS answer (`first`), including any DNS64 or DDR lookups needed for it.
 
 Build and deploy: `.github/workflows/rebuild.yml` runs `bun run build-lists` and `wrangler deploy` on every push to

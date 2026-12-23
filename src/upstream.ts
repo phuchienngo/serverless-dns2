@@ -7,6 +7,7 @@ import {
   FALLBACK_HEDGE_MS,
   HEDGE_MAX_MS,
   HEDGE_MIN_MS,
+  SERVFAIL_HEDGE_WAIT_MS,
   SHARED_WAIT_MS,
   SLOW_UPSTREAM_MS,
   UPSTREAM,
@@ -21,6 +22,7 @@ import {
   RCODE_NOERROR,
   RCODE_NXDOMAIN,
   RCODE_REFUSED,
+  RCODE_SERVFAIL,
 } from './constants.js';
 import {
   encodeName,
@@ -35,12 +37,13 @@ import {
 } from './wire.js';
 import {redirectedResult, redirectTarget} from './redirects.js';
 import {minTtl} from './response.js';
-import {Flight} from './wait.js';
-import type {Question, Result} from './types.js';
+import {Flight, waitAtMost} from './wait.js';
+import type {Diagnostics, Question, Result} from './types.js';
 
 interface UpstreamReply {
   body: Uint8Array;
   records: DnsRecord[];
+  scope?: number;
 }
 
 const lower = (c: number) => (c >= 65 && c <= 90 ? c + 32 : c);
@@ -78,19 +81,21 @@ function answers(query: Uint8Array, reply: Uint8Array): boolean {
  * source prefix or address) must be dropped. No subnet in the reply means
  * scope 0, and a query that sent source prefix 0 has nothing to match.
  */
-function echoesSubnet(
-  ecs: number[] | null,
-  reply: Uint8Array,
-  records: DnsRecord[]
-): boolean {
-  // The sent option includes its four-byte code and length header.
-  if (!ecs || ecs[6] === 0) return true;
-  const got = optOptions(reply, records).find(o => o.code === OPTION_ECS)?.data;
-  return (
-    !got ||
-    (got.length === ecs.length - 4 &&
-      got.every((b, i) => i === 3 || b === ecs[i + 4]))
-  );
+function validateSubnet(ecs: number[] | null, reply: UpstreamReply): void {
+  // Never promote a /0 privacy request, fallback or missing echo.
+  if (!ecs || !ecs[6]) return;
+  const options = optOptions(reply.body, reply.records);
+  for (const {code, data} of options) {
+    if (code !== OPTION_ECS) continue;
+    if (
+      reply.scope !== undefined ||
+      data.length !== ecs.length - 4 ||
+      !data.every((b, i) => i === 3 || b === ecs[i + 4])
+    ) {
+      throw new Error('bad upstream response');
+    }
+    reply.scope = data[3];
+  }
 }
 
 /**
@@ -124,11 +129,9 @@ async function post(
     ) {
       throw new Error('bad upstream response');
     }
-    const records = readRecords(body);
-    if (!echoesSubnet(ecs, body, records)) {
-      throw new Error('bad upstream response');
-    }
-    return {body, records};
+    const reply = {body, records: readRecords(body)};
+    validateSubnet(ecs, reply);
+    return reply;
   } finally {
     clearTimeout(timer);
   }
@@ -172,11 +175,30 @@ function recordLatency(started: number): void {
   latencyAverage = 0.8 * latencyAverage + 0.2 * elapsed;
 }
 
+/** A valid SERVFAIL is a last resort. Never initiate another request here. */
+function preferSuccess(
+  first: UpstreamReply,
+  primary: Promise<UpstreamReply>,
+  backup: Promise<UpstreamReply>,
+  preservePrimary = false
+): Promise<UpstreamReply> {
+  const other = Promise.all([primary, backup]).then(
+    ([a, b]) => {
+      const peer = a === first ? b : a;
+      const code = rcodeOf(peer.body);
+      if (code === RCODE_NOERROR || code === RCODE_NXDOMAIN) return peer;
+      return preservePrimary ? a : first;
+    },
+    () => first
+  );
+  return waitAtMost(other, SERVFAIL_HEDGE_WAIT_MS, first);
+}
+
 /**
  * Hedge the preferred lookup early. A speculative fallback is only used
  * on failure or REFUSED, so delay its retry (to UPSTREAM_BACKUP
  * if set, else to UPSTREAM, usually on the same connection), and the first
- * answer wins.
+ * answer wins unless a running peer can rescue SERVFAIL.
  */
 async function forward(
   question: Question['raw'],
@@ -200,6 +222,7 @@ async function forward(
         resolve(preferred);
         return;
       }
+      if (flags?.debug) flags.debug.hedged = true;
       hedged = new AbortController();
       post(UPSTREAM_BACKUP ?? UPSTREAM, wire, ecs, hedged).then(
         resolve,
@@ -211,8 +234,11 @@ async function forward(
     void preferred.catch(retry);
   });
   try {
-    const reply = await Promise.any([preferred, backup]);
+    let reply = await Promise.any([preferred, backup]);
     if (fallbackNeeded && !fallbackNeeded()) return reply;
+    if (hedged && rcodeOf(reply.body) === RCODE_SERVFAIL) {
+      reply = await preferSuccess(reply, preferred, backup);
+    }
     recordLatency(started);
     const elapsed = performance.now() - started;
     if (elapsed > SLOW_UPSTREAM_MS) {
@@ -236,6 +262,7 @@ export interface QueryFlags {
   dnssec: boolean;
   cd: boolean;
   ad: boolean;
+  debug?: Diagnostics;
 }
 
 /**
@@ -256,20 +283,18 @@ async function raceIdentical(
 ): Promise<UpstreamReply> {
   const controllers = [new AbortController(), new AbortController()];
   const started = performance.now();
-  const errors: UpstreamReply[] = [];
-  const attempts = controllers.map(async (controller, index) => {
-    const reply = await post(UPSTREAM, wire, ecs, controller);
-    const code = rcodeOf(reply.body);
-    if (code === RCODE_NOERROR || code === RCODE_NXDOMAIN) return reply;
-    errors[index] = reply;
-    throw new Error('unsuccessful DNS reply');
-  });
+  const [primary, backup] = controllers.map(controller =>
+    post(UPSTREAM, wire, ecs, controller)
+  );
   try {
-    const answer = await Promise.any(attempts);
+    const first = await Promise.any([primary, backup]);
+    const code = rcodeOf(first.body);
+    if (code !== RCODE_NOERROR && code !== RCODE_NXDOMAIN) {
+      return await preferSuccess(first, primary, backup, true);
+    }
     recordLatency(started);
-    return answer;
+    return first;
   } catch (error) {
-    if (errors.length) return errors[0] ?? errors[1];
     logFailure(error);
     throw error;
   } finally {
@@ -327,12 +352,12 @@ export async function askUpstream(
     const {body, records} = await queryUpstream(question, ecs, flags);
     return redirectedResult(body, q, records);
   }
-  const {body, records} = await queryUpstream(q.raw, ecs, flags);
+  const {body, records, scope} = await queryUpstream(q.raw, ecs, flags);
   body.set(u16(q.id), 0);
   if (questionCount(body) === 1) {
     body.set(q.raw, HEADER_BYTES); // The client's own case (RFC 4343).
   }
-  return {body, ttl: minTtl(body, records)};
+  return {body, ttl: minTtl(body, records), scope};
 }
 
 /** Queries in flight, so identical concurrent ones share one upstream call. */

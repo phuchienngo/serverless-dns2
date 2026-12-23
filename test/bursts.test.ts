@@ -387,3 +387,41 @@ test('a second ECS attempt can win before the speculative fallback retries', asy
     hold.release();
   }
 });
+
+test('an explicit IPv4 /0 SERVFAIL also bounds a stalled peer', async () => {
+  const stalled = gate();
+  let calls = 0;
+  upstream = mockUpstream(async q => {
+    if (++calls === 1) return result(2).body;
+    await stalled.waiting;
+    return answer(q);
+  });
+  try {
+    const reply = await Promise.race([
+      ask(1, {ecs: noSubnet()}),
+      sleep(180).then(() => null),
+    ]);
+    assert.ok(reply);
+    assert.equal(parseMsg(reply.body).rcode, 2);
+    assert.equal(calls, 2);
+  } finally {
+    stalled.release();
+  }
+});
+
+test('a good shared response still wins during failure backoff', async () => {
+  const cache = fakeCache();
+  const source = fakeCache();
+  upstream = mockUpstream(q => answer(q));
+  await ask(1, {cache: source});
+  resetCache();
+  upstream.restore();
+  upstream = mockUpstream(() => result(2).body);
+  assert.equal(parseMsg((await ask(2, {cache})).body).rcode, 2);
+  const debug = {cache: 'none', hedged: false};
+  const reply = await ask(3, {cache: source, debug});
+  assert.equal(parseMsg(reply.body).rcode, 0);
+  assert.equal(debug.cache, 'shared');
+  assert.equal(upstream.calls.length, 1);
+  assert.equal(cache.writes, 0);
+});

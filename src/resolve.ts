@@ -4,9 +4,13 @@
  */
 
 import {
+  failedRecently,
+  forgetFailure,
+  recordFailure,
   lookupFreshLocal,
   lookupLocal,
   lookupShared,
+  lookupScoped,
   store,
   type Hit,
 } from './cache.js';
@@ -35,6 +39,7 @@ import {
   stripOpt,
 } from './response.js';
 import {encodeName, parseAnswers, rcodeOf} from './wire.js';
+import {waitAtMost} from './wait.js';
 import {makeQuestion} from './query.js';
 import {cookieOption} from './cookie.js';
 import {ipv4onlyAnswer, withDns64} from './dns64.js';
@@ -147,9 +152,10 @@ export async function resolve(
  */
 function ecsEdit(
   chosen: boolean,
-  ecs: Uint8Array | null | undefined
+  ecs: Uint8Array | null | undefined,
+  scope?: number
 ): Pick<OptEdit, 'remove' | 'replace'> {
-  if (!chosen) {
+  if (!chosen || (!ecs && scope !== undefined)) {
     return {remove: OPTION_ECS};
   }
   if (!ecs) {
@@ -158,7 +164,14 @@ function ecsEdit(
   return {
     replace: {
       code: OPTION_ECS,
-      withData: data => clientEcsReply(data, ecs),
+      withData: data =>
+        scope === undefined
+          ? clientEcsReply(data, ecs)
+          : [
+              ...ecs.subarray(0, 3),
+              Math.min(ecs[2], scope),
+              ...ecs.subarray(4),
+            ],
       // No subnet in the reply means scope 0 (RFC 7871 7.3), and a client
       // that sent one gets one back (7.2.2).
       whenMissing: [...ecs.subarray(0, 3), 0, ...ecs.subarray(4)],
@@ -194,7 +207,11 @@ function shape(
     added.push(cookie);
   }
   return rewriteOpt(body, {
-    ...ecsEdit(clientChoseEcs(options), q.ecs),
+    ...ecsEdit(
+      clientChoseEcs(options),
+      q.ecs,
+      result.hit ? result.scope : undefined
+    ),
     add: added,
     pad: q.padding,
   });
@@ -251,7 +268,7 @@ async function probeAddress(
   const key = cacheKey(options.host, q, ecs);
   return (
     lookupFreshLocal(key, q)?.() ??
-    fetchFresh(key, q, ecs, {...options, cache: undefined})
+    fetchFresh(key, q, ecs, {...options, cache: undefined, debug: undefined})
   );
 }
 
@@ -260,21 +277,55 @@ function fetchFresh(
   key: string,
   q: Question,
   ecs: number[] | null,
-  options: ResolveOptions
+  options: ResolveOptions,
+  group?: string
 ): Promise<Result> {
   const {cache, waitUntil} = options;
+  const failure = failedRecently(key);
+  if (failure) {
+    if (options.debug?.cache === 'miss') options.debug.cache = 'failure';
+    const body =
+      failure === 'network'
+        ? upstreamFailure(q).body
+        : respond(q, RCODE_SERVFAIL, []);
+    return Promise.resolve({body, hit: true, ttl: 0});
+  }
   return coalesce(
     key,
     q,
     async isCurrent => {
-      const upstream = askUpstream(q, ecs, queryFlags(q));
+      const flags = queryFlags(q);
+      if (options.debug) flags.debug = options.debug;
+      const upstream = askUpstream(q, ecs, flags);
       const probe =
         q.type === TYPE_HTTPS
           ? startEchProbe(q, () => probeAddress(q, ecs, options), waitUntil)
           : null;
-      const answer = await upstream;
+      let answer: Result;
+      try {
+        answer = await upstream;
+      } catch (error) {
+        if (isCurrent()) recordFailure(key, 'network');
+        throw error;
+      }
+      if (isCurrent()) {
+        if (rcodeOf(answer.body) === RCODE_SERVFAIL)
+          recordFailure(key, 'servfail');
+        else forgetFailure(key);
+      }
       const result = probe ? await addEch(answer, q, probe) : answer;
-      if (isCurrent()) store(cache, key, result, waitUntil);
+      if (!result) return answer; // ECH deadline. Let a later request try again.
+      if (isCurrent()) {
+        if (
+          !group &&
+          ecs &&
+          result.scope !== undefined &&
+          result.scope < ecs[6]
+        ) {
+          group = cacheKey(options.host, q, null);
+        }
+        store(cache, key, result, waitUntil, group, ecs);
+      }
       return result;
     },
     waitUntil
@@ -294,7 +345,20 @@ function answer(
 
   const ecs = ecsOf(options);
   const key = cacheKey(options.host, q, ecs);
-  const local = lookupLocal(key, q);
+  let local = lookupLocal(key, q, ecs);
+  let group: string | undefined;
+  if (!local && ecs && ecs[6]) {
+    group = cacheKey(options.host, q, null);
+    local = lookupScoped(group, ecs, q);
+  }
+  if (options.debug) {
+    if (local) {
+      options.debug.cache =
+        local.result.scope === undefined ? 'memory' : 'scope';
+    } else {
+      options.debug.cache = currentLookup(key) ? 'coalesced' : 'miss';
+    }
+  }
   if (local && !local.refresh) return local.result;
 
   if (local) {
@@ -306,7 +370,7 @@ function answer(
 
   // Race the Cache API against upstream. coalesce keeps its owner's task
   // alive through the cache write even when a shared hit wins.
-  const fetching = fetchFresh(key, q, ecs, options);
+  const fetching = fetchFresh(key, q, ecs, options, group);
   if (!options.cache) return fetching;
   const shared = lookupShared(
     options.cache,
@@ -315,7 +379,15 @@ function answer(
     currentLookup(key),
     options.waitUntil
   ).catch(() => null);
-  return firstAnswer(shared, fetching);
+  const chosen = firstAnswer(shared, fetching);
+  const debug = options.debug;
+  if (!debug) return chosen;
+  return chosen.then(result => {
+    if (result.hit)
+      debug.cache =
+        rcodeOf(result.body) === RCODE_SERVFAIL ? 'failure' : 'shared';
+    return result;
+  });
 }
 
 /**
@@ -334,15 +406,9 @@ export async function firstAnswer(
   if (rcodeOf(first.body) !== RCODE_SERVFAIL) return first;
   // A DNS failure is still a fulfilled upstream Promise. Do not make a
   // slow cache backend turn a quick SERVFAIL into an unbounded wait.
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const timeout = new Promise<null>(done => {
-      timer = setTimeout(done, SERVFAIL_CACHE_WAIT_MS, null);
-    });
-    return (await Promise.race([shared, timeout]))?.result ?? first;
-  } finally {
-    clearTimeout(timer);
-  }
+  return (
+    (await waitAtMost(shared, SERVFAIL_CACHE_WAIT_MS, null))?.result ?? first
+  );
 }
 
 /**

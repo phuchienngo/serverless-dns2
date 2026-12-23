@@ -153,3 +153,20 @@ export class Flight<T> {
     }
   }
 }
+
+/** Bound extra work on the same request. The caller owns any late work. */
+export async function waitAtMost<T, F>(
+  work: Promise<T>,
+  ms: number,
+  fallback: F
+): Promise<T | F> {
+  let timer: Timer = null;
+  const timeout = new Promise<F>(done => {
+    timer = setTimeout(done, ms, fallback);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    cancel(timer);
+  }
+}

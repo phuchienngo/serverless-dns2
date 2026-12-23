@@ -410,12 +410,15 @@ describe('forwarding to the upstream', () => {
     assert.equal(writes, 1);
   });
 
-  test('SERVFAIL from the upstream is returned but not cached', async () => {
+  test('SERVFAIL suppresses immediate retries for one second', async () => {
     const name = fresh();
     useUpstream(q =>
       makeResponse({qname: name, qtype: T.A, rcode: 2, opt: {do: q.opt?.do}})
     );
     assert.equal((await ask(name, T.A)).msg.rcode, 2);
+    assert.equal((await ask(name, T.A)).msg.rcode, 2);
+    assert.equal(upstream.calls.length, 1);
+    testClock.tick(1000);
     await ask(name, T.A);
     assert.equal(upstream.calls.length, 2);
   });
@@ -1447,3 +1450,57 @@ describe('DNS64 well-known name and PTR', () => {
     assert.equal(msg.answer[1].name, '34.216.184.93.in-addr.arpa.');
   });
 });
+
+for (const delayed of ['key', 'address']) {
+  test(`a stalled ECH ${delayed} cannot delay HTTPS or poison the cache`, async () => {
+    loadCloudflareRanges({v4: ['104.16.0.0/13']});
+    const name = fresh('cf');
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const kept: Promise<unknown>[] = [];
+    useUpstream(async q => {
+      const {name: qname, type: qtype} = q.question[0];
+      if (qtype === T.A) {
+        if (delayed === 'address') await pending;
+        return makeResponse({
+          qname,
+          qtype,
+          answer: [{type: T.A, ttl: 60, rdata: ip4('104.16.0.1')}],
+        });
+      }
+      if (qname === ECH_FRONT_DOMAIN + '.') {
+        if (delayed === 'key') await pending;
+        return makeResponse({
+          qname,
+          qtype,
+          answer: [
+            {type: T.HTTPS, ttl: 60, rdata: [0, 1, 0, 0, 5, 0, 2, 1, 2]},
+          ],
+        });
+      }
+      return makeResponse({qname, qtype});
+    });
+    try {
+      const first = await Promise.race([
+        ask(
+          name,
+          T.HTTPS,
+          {},
+          {waitUntil: (p: Promise<unknown>) => kept.push(p)}
+        ),
+        new Promise<null>(done => setTimeout(done, 150, null)),
+      ]);
+      assert.ok(first);
+      assert.equal(first.msg.answer.length, 0);
+      assert.equal(first.msg.rcode, 0);
+    } finally {
+      release();
+      await Promise.all(kept);
+    }
+    const second = await ask(name, T.HTTPS);
+    assert.equal(second.msg.answer.length, 1);
+    assert.equal(second.msg.answer[0].type, T.HTTPS);
+  });
+}
