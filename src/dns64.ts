@@ -16,12 +16,14 @@ import {
   TYPE_A,
   TYPE_AAAA,
   TYPE_CNAME,
+  TYPE_DS,
   TYPE_PTR,
 } from './constants.js';
 import {makeQuestion} from './query.js';
-import {makeRecord, respond} from './response.js';
+import {makeRecord, respond, respondNegative} from './response.js';
 import {
   encodeName,
+  FLAG_AA,
   parseAnswers,
   readName,
   rcodeOf,
@@ -72,19 +74,33 @@ const IPV4ONLY_ADDRESSES = [
   [192, 0, 0, 171],
 ];
 
-/**
- * The AAAA answer for `ipv4only.arpa` (RFC 7050): its two addresses inside the
- * prefix, which is how a client learns the prefix. Made locally.
- * @return Null for any other question.
+/** Authoritative DNS64 discovery zone (RFC 8880 §7.1). Only DS at
+ * the apex is resolved normally so clients can verify the delegation.
  */
 export function ipv4onlyAnswer(q: Question): Result | null {
-  if (q.type !== TYPE_AAAA || q.name !== IPV4ONLY) {
-    return null;
+  const apex = q.name === IPV4ONLY;
+  if (apex ? q.type === TYPE_DS : !q.name.endsWith('.' + IPV4ONLY)) return null;
+  let body: Uint8Array;
+  if (apex && (q.type === TYPE_A || q.type === TYPE_AAAA)) {
+    const records = IPV4ONLY_ADDRESSES.map(a =>
+      makeRecord(
+        q.type,
+        TTL_LOCAL,
+        q.type === TYPE_A ? a : [...DNS64_PREFIX, ...a]
+      )
+    );
+    body = respond(q, RCODE_NOERROR, records);
+  } else {
+    body = respondNegative(
+      q,
+      apex ? RCODE_NOERROR : RCODE_NXDOMAIN,
+      TTL_LOCAL,
+      undefined,
+      encodeName(IPV4ONLY)
+    );
   }
-  const records = IPV4ONLY_ADDRESSES.map(a =>
-    makeRecord(TYPE_AAAA, TTL_LOCAL, [...DNS64_PREFIX, ...a])
-  );
-  return {body: respond(q, RCODE_NOERROR, records), ttl: TTL_LOCAL};
+  body[2] |= FLAG_AA;
+  return {body, ttl: TTL_LOCAL};
 }
 
 /**

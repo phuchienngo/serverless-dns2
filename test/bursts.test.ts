@@ -294,7 +294,7 @@ test('a failed replacement does not launch a retry for every waiter', async () =
   assert.equal(runs, 2);
 });
 
-test('a slow fallback does not launch a hedge after the ECS response succeeded', async () => {
+test('a prompt ECS success cancels the speculative fallback and its hedge', async () => {
   const hold = gate();
   upstream = mockUpstream(async q => {
     if (q.opt?.options.find(o => o.code === 8)?.data[2] === 0)
@@ -305,7 +305,7 @@ test('a slow fallback does not launch a hedge after the ECS response succeeded',
     const reply = await ask(1, {ip: '203.0.113.72'});
     assert.equal(parseMsg(reply.body).rcode, 0);
     await sleep(75);
-    assert.equal(upstream.calls.length, 2);
+    assert.equal(upstream.calls.length, 1);
   } finally {
     hold.release();
   }
@@ -365,7 +365,7 @@ test('clients arriving after a Cache API miss share it while upstream is pending
   assert.equal(cache.reads, 1);
 });
 
-test('a second ECS attempt can win before the speculative fallback retries', async () => {
+test('a second ECS attempt can win before the speculative fallback starts', async () => {
   const hold = gate();
   let preferred = 0;
   let fallback = 0;
@@ -382,7 +382,7 @@ test('a second ECS attempt can win before the speculative fallback retries', asy
     const reply = await ask(1, {ip: '203.0.113.72'});
     assert.equal(parseMsg(reply.body).rcode, 0);
     assert.equal(preferred, 2);
-    assert.equal(fallback, 1);
+    assert.equal(fallback, 0);
   } finally {
     hold.release();
   }
@@ -424,4 +424,56 @@ test('a good shared response still wins during failure backoff', async () => {
   assert.equal(debug.cache, 'shared');
   assert.equal(upstream.calls.length, 1);
   assert.equal(cache.writes, 0);
+});
+
+test('a cold request starts the edge read first without waiting for it or duplicating it', async () => {
+  const order: string[] = [];
+  const hold = gate();
+  const cache = fakeCache();
+  cache.match = async () => {
+    order.push('edge');
+    await hold.waiting;
+    return undefined;
+  };
+  upstream = mockUpstream(q => {
+    order.push('upstream');
+    return answer(q);
+  });
+  try {
+    const pair = Promise.all([ask(1, {cache}), ask(2, {cache})]);
+    assert.deepEqual(order, ['edge', 'upstream']);
+    const replies = await Promise.race([pair, sleep(100).then(() => null)]);
+    assert.ok(replies);
+    assert.deepEqual(
+      replies.map(r => parseMsg(r.body).id),
+      [1, 2]
+    );
+  } finally {
+    hold.release();
+  }
+});
+
+test('a delayed /0 fallback is not retried after preferred ECS succeeds', async () => {
+  const preferred = gate();
+  const privacy = gate();
+  let fallbacks = 0;
+  upstream = mockUpstream(async q => {
+    if (q.opt?.options.find(o => o.code === 8)?.data[2] === 0) {
+      fallbacks++;
+      preferred.release();
+      await privacy.waiting;
+    } else {
+      await preferred.waiting;
+    }
+    return answer(q);
+  });
+  try {
+    const result = await ask(1, {ip: '203.0.113.72'});
+    assert.equal(parseMsg(result.body).rcode, 0);
+    await sleep(75);
+    assert.equal(fallbacks, 1);
+  } finally {
+    preferred.release();
+    privacy.release();
+  }
 });

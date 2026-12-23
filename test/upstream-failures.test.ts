@@ -288,12 +288,21 @@ describe('the upstream resolver misbehaves', () => {
     assert.equal(retry.msg.id, 987);
     assert.equal(retry.msg.question[0].name, name.toUpperCase() + '.');
     assert.equal(retry.body[2] & 1, 0);
-    assert.deepEqual(edeCodes(retry.msg), [EDE_NETWORK_ERROR]);
+    assert.deepEqual(edeCodes(retry.msg), [EDE_NETWORK_ERROR, 13]);
     assert.equal(calls, 0);
     testClock.tick(1000);
     const next = await ask(name);
     assert.equal(next.msg.rcode, RCODE.NOERROR);
     assert.equal(next.msg.answer.length, 1);
+  });
+
+  test('cached SERVFAIL carries EDE 13 only on EDNS requests', async () => {
+    const name = fresh();
+    useUpstream(withRcode(RCODE.SERVFAIL));
+    assert.deepEqual(edeCodes((await ask(name)).msg), []);
+    assert.deepEqual(edeCodes((await ask(name)).msg), [13]);
+    assert.equal((await ask(name, {edns: false})).msg.optCount, 0);
+    assert.equal(calls, 1);
   });
 
   test('backoff doubles to 8 seconds, isolates flags and resets on recovery', async () => {
@@ -453,7 +462,7 @@ describe('the cache while the upstream is down', () => {
   });
 });
 
-describe('with a client subnet (two upstream queries)', () => {
+describe('with a client subnet (deferred fallback)', () => {
   beforeEach(() => setEcsEnabled(true));
   const IP = '203.0.113.5';
   /** The query carries a subnet with an address (not the prefix-0 one). */
@@ -466,10 +475,11 @@ describe('with a client subnet (two upstream queries)', () => {
     (i, q, raw, signal) =>
       (hasSubnet(raw) ? withSubnet : withoutSubnet)(i, q, raw, signal);
 
-  test('both are sent, one with the subnet and one without', async () => {
-    useUpstream(ok);
-    await ask(fresh(), {}, IP);
-    assert.equal(calls, 2);
+  test('a fast located answer uses only its own subnet', async () => {
+    useUpstream(byQuery(ok, httpError(500)));
+    const result = await ask(fresh(), {}, IP);
+    assert.equal(result.msg.rcode, RCODE.NOERROR);
+    assert.equal(calls, 1);
   });
 
   test('REFUSED to the subnet query: the answer without it is used (RFC 7871 7.1.3)', async () => {

@@ -59,7 +59,14 @@ export interface Context {
 /** Per-request only. Never stored in shared results or the Cache API. */
 export interface Diagnostics {
   cache:
-    'none' | 'memory' | 'shared' | 'miss' | 'coalesced' | 'failure' | 'scope';
+    | 'none'
+    | 'memory'
+    | 'shared'
+    | 'miss'
+    | 'coalesced'
+    | 'failure'
+    | 'scope'
+    | 'negative';
   hedged: boolean;
 }
 

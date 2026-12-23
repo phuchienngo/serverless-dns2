@@ -67,7 +67,7 @@ describe('localAnswer', () => {
         Buffer.from(rdata.subarray(i + 1, i + 1 + rdata[i])).toString()
       );
     }
-    assert.deepEqual(keys, ['exterr=3,15,19,23']);
+    assert.deepEqual(keys, ['exterr=3,13,15,19,23']);
     assert.equal(answer.ttl, 300);
     assert.equal(
       localAnswer(q('other.example.com', T.RESINFO), 'dns.example.com'),
@@ -95,7 +95,7 @@ describe('EDE_PRODUCED', () => {
       EDE_PRODUCED,
       [...new Set(EDE_PRODUCED)].sort((a, b) => a - b)
     );
-    assert.deepEqual(EDE_PRODUCED, [3, 15, 19, 23]);
+    assert.deepEqual(EDE_PRODUCED, [3, 13, 15, 19, 23]);
   });
 });
 

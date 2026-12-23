@@ -50,6 +50,20 @@ describe('firstAnswer', () => {
     assert.equal((await firstAnswer(hitAfter(30, 1), failed)).ttl, 1);
   });
 
+  test('a stalled cache read cannot mask a transport failure indefinitely', async () => {
+    const stalled = new Promise<null>(() => {});
+    const failed = Promise.reject(new Error('offline'));
+    await assert.rejects(
+      Promise.race([
+        firstAnswer(stalled, failed),
+        sleep(300).then(() => {
+          throw new Error('cache wait did not end');
+        }),
+      ]),
+      /offline/
+    );
+  });
+
   test('a miss and a failed upstream is the upstream error', async () => {
     const failed = Promise.reject(new Error('down'));
     await assert.rejects(firstAnswer(Promise.resolve(null), failed), /down/);

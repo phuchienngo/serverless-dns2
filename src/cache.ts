@@ -22,6 +22,7 @@ import {
   rcodeOf,
   readRecords,
 } from './wire.js';
+import {resetDenials} from './negative.js';
 import {Flight, LATE} from './wait.js';
 import type {Question, Result} from './types.js';
 
@@ -138,6 +139,7 @@ const reads = new WeakMap<Flight<Result>, Flight<Entry | null>>();
 /** Empties the memory cache (for tests). */
 export function resetCache(): void {
   localCache.clear();
+  resetDenials();
   failures.clear();
 }
 
@@ -301,13 +303,20 @@ async function readEntry(cache: Cache, key: string): Promise<Entry | null> {
   return entry;
 }
 
+/** Start the edge read before launching the upstream subrequests. The
+ * caller registers it with the owner synchronously in lookupShared. */
+export function startRead(cache: Cache, key: string): Promise<Entry | null> {
+  return readEntry(cache, key).catch(() => null);
+}
+
 /** Share bytes and timestamps, never a Response or a client-specific packet. */
 export async function lookupShared(
   cache: Cache | undefined,
   key: string,
   q: Question,
   owner?: Flight<Result>,
-  keepAlive?: (promise: Promise<unknown>) => void
+  keepAlive?: (promise: Promise<unknown>) => void,
+  started?: Promise<Entry | null>
 ): Promise<Hit | null> {
   if (!cache) return null;
   const active = owner && reads.get(owner);
@@ -317,7 +326,7 @@ export async function lookupShared(
     if (value === LATE) return null;
     entry = value;
   } else {
-    const reading = readEntry(cache, key).catch(() => null);
+    const reading = started ?? startRead(cache, key);
     if (owner) reads.set(owner, new Flight(reading));
     keepAlive?.(reading);
     entry = await reading;

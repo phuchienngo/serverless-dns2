@@ -47,6 +47,8 @@ export const STALE_TTL = 30;
  */
 export const HEDGE_MIN_MS = 3;
 export const HEDGE_MAX_MS = 8;
+/** Avoid competing with the preferred query on the usual fast response. */
+export const FALLBACK_START_MS = 12;
 export const FALLBACK_HEDGE_MS = 50;
 /** Extra wait for a successful peer when a running hedge races SERVFAIL. */
 export const SERVFAIL_HEDGE_WAIT_MS = 12;

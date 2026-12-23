@@ -155,12 +155,14 @@ export const ALPN_HTTP = ['h2', 'h3'];
 
 /** Extended DNS Error info codes (RFC 8914) that are used. */
 export const EDE_STALE_ANSWER = 3;
+export const EDE_CACHED_ERROR = 13;
 export const EDE_STALE_NXDOMAIN = 19;
 export const EDE_NETWORK_ERROR = 23;
 export const EDE_BLOCKED = 15;
 /** Every Extended DNS Error code this gateway sends, which RESINFO lists. */
 export const EDE_PRODUCED = [
   EDE_STALE_ANSWER,
+  EDE_CACHED_ERROR,
   EDE_BLOCKED,
   EDE_STALE_NXDOMAIN,
   EDE_NETWORK_ERROR,

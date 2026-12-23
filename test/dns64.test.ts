@@ -263,11 +263,11 @@ describe('ipv4onlyAnswer (RFC 7050)', () => {
     assert.ok(m.answer.every(r => r.type === T.AAAA));
   });
 
-  test('is null for other names and types', () => {
+  test('leaves other zones and the delegation DS to the resolver', () => {
     const ask = (name: string, type: number) =>
       ipv4onlyAnswer(parseQuestion(makeQuery(name, type)));
-    assert.equal(ask('ipv4only.arpa', T.A), null);
-    assert.equal(ask('a.ipv4only.arpa', T.AAAA), null);
+    assert.equal(ask('ipv4only.arpa', T.DS), null);
+    assert.equal(ask('aipv4only.arpa', T.AAAA), null);
     assert.equal(ask('example.com', T.AAAA), null);
   });
 });

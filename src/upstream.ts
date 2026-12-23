@@ -5,6 +5,7 @@
 
 import {
   FALLBACK_HEDGE_MS,
+  FALLBACK_START_MS,
   HEDGE_MAX_MS,
   HEDGE_MIN_MS,
   SERVFAIL_HEDGE_WAIT_MS,
@@ -302,10 +303,9 @@ async function raceIdentical(
   }
 }
 
-/**
- * Sends one query with ECS and one without, in parallel. The ECS answer takes
- * precedence unless it is REFUSED (RFC 7871 7.1.3) or fails. Both are
- * hedged, so a slow upstream connection does not hold either of them back.
+/** Start /0 immediately after REFUSED or failure (RFC 7871 §7.1.3).
+ * A stalled ECS request gets its normal hedge first. If it is still pending
+ * at the fallback deadline, overlap /0 without overriding a valid ECS answer.
  */
 export async function queryUpstream(
   question: Question['raw'],
@@ -326,16 +326,26 @@ export async function queryUpstream(
     return preferred;
   }
   let needed = true;
-  const fallback = forward(question, fallbackEcs, flags, () => needed);
-  void fallback.catch(() => {}); // Only read if the ECS answer is unusable.
+  let fallback: Promise<UpstreamReply> | undefined;
+  const startFallback = () => {
+    fallback = forward(question, fallbackEcs, flags, () => needed);
+    void fallback.catch(() => {}); // Only read if ECS is unusable.
+  };
+  // Preserve the parallel privacy race for an explicit IPv6 /0.
+  if (!ecs[6]) startFallback();
+  const timer = ecs[6] ? setTimeout(startFallback, FALLBACK_START_MS) : null;
   try {
     const reply = await preferred;
-    if (rcodeOf(reply.body) === RCODE_REFUSED) return fallback;
-    needed = false;
-    return reply;
+    if (rcodeOf(reply.body) !== RCODE_REFUSED) {
+      needed = false;
+      return reply;
+    }
   } catch {
-    return fallback; // The subnet query failed; the other one may not have.
+    // Transport failure on both preferred attempts.
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
+  return fallback ?? forward(question, fallbackEcs, flags, () => needed);
 }
 
 /**

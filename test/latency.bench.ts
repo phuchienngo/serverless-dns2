@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {loadBlocklist} from '../src/blocklist.js';
 import {resetCache} from '../src/cache.js';
 import {route} from '../src/handlers.js';
-import {ip4, makeQuery, makeResponse, T} from './helpers.js';
+import {ip4, makeQuery, makeResponse, soaRdata, T} from './helpers.js';
 
 loadBlocklist(
   new Uint8Array(readFileSync('build/blocklist.bin')).buffer,
@@ -22,9 +22,12 @@ const ctx = {
   } as unknown as Cache,
   // Omit waitUntil so speculative background work cannot outlive this mock.
 };
-const wire = (domain: string) => Buffer.from(makeQuery(domain, T.A));
-const get = (domain: string) =>
-  new Request(host + '/dns-query?dns=' + wire(domain).toString('base64url'));
+const wire = (domain: string, type: number = T.A) =>
+  Buffer.from(makeQuery(domain, type));
+const get = (domain: string, type: number = T.A) =>
+  new Request(
+    host + '/dns-query?dns=' + wire(domain, type).toString('base64url')
+  );
 const query = wire(name);
 const post = () =>
   new Request(host + '/dns-query', {
@@ -64,8 +67,10 @@ async function measure(
         assert.equal(json.Answer.length, 2);
       } else {
         const bytes = new Uint8Array(await res.arrayBuffer());
-        assert.equal(bytes[3] & 15, label.includes('blocked') ? 3 : 0);
-        assert.equal(bytes[7], label.includes('blocked') ? 0 : 2);
+        const negative =
+          label.includes('blocked') || label.includes('NXDOMAIN');
+        assert.equal(bytes[3] & 15, negative ? 3 : 0);
+        assert.equal(bytes[7], negative ? 0 : 2);
       }
     }
   }
@@ -86,7 +91,26 @@ try {
   await measure('POST hit', post);
   await measure('JSON hit', new Request(host + '/resolve?name=' + name));
   await measure('GET blocked', get('analytics.example.com'));
-  await measure('GET miss (mock ECS + fallback)', get(name), true);
+  await measure('GET miss (mock ECS)', get(name), true);
+  const missing = 'gone.example.com';
+  const denied = makeResponse({
+    qname: missing,
+    qtype: T.A,
+    rcode: 3,
+    authority: [
+      {name: 'example.com', type: T.SOA, ttl: 300, rdata: soaRdata(300)},
+    ],
+  });
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response(denied);
+  };
+  await route(get(missing), ctx);
+  const initial = calls;
+  assert.ok(initial > 0);
+  await measure('GET NXDOMAIN hit (AAAA after A)', get(missing, T.AAAA));
+  assert.equal(calls, initial);
 } finally {
   globalThis.fetch = original;
 }

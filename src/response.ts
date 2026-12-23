@@ -124,10 +124,21 @@ export function respondNegative(
   q: Question,
   rcode: number,
   ttl: number,
-  ede?: Ede
+  ede?: Ede,
+  owner?: number[]
 ): Uint8Array {
   const rdata = [...soaFields(), ...u32(ttl)];
-  return build(q, rcode, [], [makeRecord(TYPE_SOA, ttl, rdata)], ede);
+  return respondWithSoa(q, rcode, makeRecord(TYPE_SOA, ttl, rdata, owner), ede);
+}
+
+/** Build a negative answer with an already encoded authority record. */
+export function respondWithSoa(
+  q: Question,
+  rcode: number,
+  soa: number[],
+  ede?: Ede
+): Uint8Array {
+  return build(q, rcode, [], [soa], ede);
 }
 
 function build(

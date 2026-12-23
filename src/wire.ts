@@ -101,14 +101,17 @@ export function skipName(b: Uint8Array, offset: number): number {
 }
 
 /**
- * Reads a possibly compressed name.
+ * Reads a possibly compressed name. Optionally append its expanded wire
+ * form so RDATA can safely move to another packet, preserving label bytes.
  * @return The name with a trailing dot, and the
  *     offset of the first byte after it.
  */
 export function readName(
   b: Uint8Array,
-  offset: number
+  offset: number,
+  expanded?: number[]
 ): {name: string; next: number} {
+  const start = expanded?.length ?? 0;
   const labels = [];
   let next = -1;
   for (let jumps = 0; jumps < 32;) {
@@ -117,6 +120,7 @@ export function readName(
     }
     const length = b[offset];
     if (length === 0) {
+      expanded?.push(0);
       return {name: labels.join('.') + '.', next: next < 0 ? offset + 1 : next};
     }
     if ((length & 0xc0) === 0xc0) {
@@ -126,6 +130,12 @@ export function readName(
       offset = ((length & 0x3f) << 8) | b[offset + 1];
       jumps++;
       continue;
+    }
+    if (expanded) {
+      if (length > 63 || expanded.length - start + length + 2 > 255) {
+        throw new Error('bad expanded name');
+      }
+      expanded.push(...b.subarray(offset, offset + length + 1));
     }
     labels.push(latin1(b.subarray(offset + 1, offset + 1 + length)));
     offset += length + 1;

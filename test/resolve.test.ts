@@ -704,9 +704,9 @@ describe('client subnet (RFC 7871)', () => {
     const name = fresh();
     await ask(name, T.A, {}, {ip: '203.0.113.1'});
     await ask(name, T.A, {}, {ip: '203.0.113.200'});
-    assert.equal(upstream.calls.length, 2, 'same /24');
+    assert.equal(upstream.calls.length, 1, 'same /24');
     await ask(name, T.A, {}, {ip: '198.51.100.1'});
-    assert.equal(upstream.calls.length, 4, 'another /24');
+    assert.equal(upstream.calls.length, 2, 'another /24');
   });
 
   test('an ECS option from the upstream is removed for a client that sent none (RFC 7871 7.2.2)', async () => {
@@ -769,7 +769,7 @@ describe('client subnet: a server that refuses it (RFC 7871 7.1.3)', () => {
     assert.equal(msg.answer.length, 1);
   });
 
-  test('starts the non-ECS lookup before the ECS refusal arrives', async () => {
+  test('starts /0 immediately on refusal, even before the fallback timer', async () => {
     let refuse!: () => void;
     const refusal = new Promise<void>(resolve => (refuse = resolve));
     useUpstream(async q => {
@@ -780,19 +780,28 @@ describe('client subnet: a server that refuses it (RFC 7871 7.1.3)', () => {
     const queries = upstream.calls.map(call => hasEcs(call.query));
     refuse();
     assert.equal((await answer).msg.rcode, 0);
-    assert.deepEqual(queries, [true, false]);
+    assert.deepEqual(queries, [true]);
+    assert.deepEqual(
+      upstream.calls.map(c => hasEcs(c.query)),
+      [true, false]
+    );
   });
 
   test('keeps the ECS answer when the non-ECS lookup finishes first', async () => {
     let release!: () => void;
     const preferred = new Promise<void>(resolve => (release = resolve));
+    let notify!: () => void;
+    const early = new Promise<void>(done => (notify = done));
     useUpstream(async q => {
-      if (!hasEcs(q)) return answerA(q, 30);
+      if (!hasEcs(q)) {
+        notify();
+        return answerA(q, 30);
+      }
       await preferred;
       return answerA(q);
     });
     const answer = ask(fresh(), T.A, {}, {ip: '203.0.113.77'});
-    await Promise.resolve();
+    await early;
     release();
     assert.equal((await answer).msg.answer[0].ttl, 300);
   });
@@ -810,7 +819,7 @@ describe('client subnet: a server that refuses it (RFC 7871 7.1.3)', () => {
     await answer;
     assert.deepEqual(
       upstream.calls.map(call => hasEcs(call.query)),
-      [true, false, true]
+      [true, true, false]
     );
   });
 
@@ -864,11 +873,11 @@ describe('client subnet: a client that asks not to be located (RFC 7871 7.1.2)',
     const name = fresh();
     await ask(name, T.A, {}, {ip: '203.0.113.1'});
     await ask(name, T.A, {}, {ip: '203.0.113.1', ecs: none});
-    assert.equal(upstream.calls.length, 4, 'not served from the /24 entry');
+    assert.equal(upstream.calls.length, 3, 'not served from the /24 entry');
     await ask(name, T.A, {}, {ip: '198.51.100.9', ecs: none});
-    assert.equal(upstream.calls.length, 4, 'the same entry for any IP');
+    assert.equal(upstream.calls.length, 3, 'the same entry for any IP');
     await ask(name, T.A, {}, {ecs: null});
-    assert.equal(upstream.calls.length, 5, 'not shared with "no ECS"');
+    assert.equal(upstream.calls.length, 4, 'not shared with "no ECS"');
   });
 
   test('the answer carries the upstream ECS option, scope 0', async () => {
@@ -1060,9 +1069,9 @@ describe('best-effort ECH for Cloudflare-hosted names', () => {
     assert.equal(msg.answer.length, 1);
     const probes = () =>
       upstream.calls.filter(c => c.query.question[0].type === T.A);
-    assert.equal(probes().length, 2, 'the original A with ECS and fallback');
+    assert.equal(probes().length, 1, 'the original A with ECS');
     await ask(name, T.HTTPS, {}, {ip: '203.0.114.7'});
-    assert.equal(probes().length, 4);
+    assert.equal(probes().length, 2);
   });
 
   test('ECH ignores stale A data and answers for different DNSSEC flags', async () => {
@@ -1215,7 +1224,7 @@ describe('resolver information (RFC 9606)', () => {
         Buffer.from(rdata.subarray(i + 1, i + 1 + rdata[i])).toString()
       );
     }
-    assert.deepEqual(strings, ['exterr=3,15,19,23']);
+    assert.deepEqual(strings, ['exterr=3,13,15,19,23']);
     assert.equal(upstream.calls.length, 0);
   });
 

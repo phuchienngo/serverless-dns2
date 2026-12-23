@@ -5,7 +5,7 @@
   (`/dns-query?name=...` also returns JSON.)
 - `/apple` — a page that makes an Apple DNS profile (see below); `/cloudflare-ips.json` — the Cloudflare ranges it measures.
 
-For request diagnostics, try `/resolve?name=example.org&type=A&debug=1`. The JSON-only `Debug` object reports the configured upstream host, DNS resolution time in ms, whether this request launched a hedge, blocking and its reason, and whether the answer was stale. The cache field can be `none` (local handling), `miss`, `coalesced`, `memory`, `scope` (another subnet), `shared` (Cache API), or `failure`. A shared hit can race an upstream request. Debug responses use `private, no-store`. Ordinary JSON and binary responses omit diagnostics.
+For request diagnostics, try `/resolve?name=example.org&type=A&debug=1`. The JSON-only `Debug` object reports the configured upstream host, DNS resolution time in ms, whether this request launched a hedge, blocking and its reason, and whether the answer was stale. The cache field can be `none` (local handling), `miss`, `coalesced`, `memory`, `negative` (fresh NXDOMAIN reuse), `scope` (another subnet), `shared` (Cache API), or `failure`. A shared hit can race an upstream request. Debug responses use `private, no-store`. Ordinary JSON and binary responses omit diagnostics.
 
 Config: the only secret is the optional `COOKIE_SECRET` (see DNS Cookies below). The upstream DoH URL (`UPSTREAM`, optional `UPSTREAM_BACKUP`) and the other knobs are in `src/config.ts`.
 
@@ -24,7 +24,7 @@ then set `dns_ddr_version 1` and `networkmonitor_async_privdns_resolution 1` via
 ## Extras
 
 - The gateway sends DNS queries and retries to [Google Public DNS](https://developers.google.com/speed/public-dns/docs/doh) at `https://dns.google/dns-query`. ECS is on (`ECS_ENABLED` in `src/config.ts`), so Google receives the client subnet when available. Set `ECS_ENABLED` to false to omit ECS and share one cache entry across clients.
-- Honours a client-supplied ECS (dnsproxy / AdGuard Home `edns-addr`). Source prefix 0, such as Firefox's `::/0`, is sent as supplied (RFC 7871 7.1.2). Otherwise the subnet is the client's address from `CF-Connecting-IP` (/24, /48). A query with no subnet is still sent with ECS source prefix 0, because Google would otherwise make one up from the Worker's own Cloudflare address. When the query has a subnet, one query with ECS and one without are sent in parallel; the ECS answer is used unless it is REFUSED (RFC 7871 7.1.3; Akamai refuses ECS from Google) or fails, then the other one is. The one that loses is not cancelled. A client's own subnet option that is malformed (unknown family, wrong number of address octets, bits past the prefix) is FORMERR (RFC 7871 6, 7.2.1).
+- Honours a client-supplied ECS (dnsproxy / AdGuard Home `edns-addr`). Source prefix 0, such as Firefox's `::/0`, is sent as supplied (RFC 7871 7.1.2). Otherwise the subnet is the client's address from `CF-Connecting-IP` (/24, /48). A query with no subnet is still sent with ECS source prefix 0, because Google would otherwise make one up from the Worker's own Cloudflare address. For a nonzero prefix the Worker first asks with that subnet. It starts the privacy fallback on REFUSED or transport failure, or after 12 ms if the located request is still pending. A valid located answer keeps priority. A client's own subnet option that is malformed (unknown family, wrong number of address octets, bits past the prefix) is FORMERR (RFC 7871 6, 7.2.1).
 - `ANY` queries get a minimal HINFO locally (`BLOCK_ANY`; not with DO, which the upstream answers with signatures, RFC 8482 4.2); `REDIRECTS` in `src/config.ts` answers a name with another name's A/AAAA records (now `medium.com` -> `voz.vn`); not for a query with DO, since what is made here carries no signature.
 - `/resolve?name=8.8.8.8&type=PTR` converts an IP to its reverse name.
 - The DO and CD bits of a query are passed to the upstream (DNSSEC records and `AD` come back as asked; a query with AD but no DO also gets `AD`). Answers made
@@ -48,10 +48,10 @@ Three optional features, none of which touches the caches or their TTLs.
   (it could not validate), nor for private, loopback, documentation, multicast and other non-global addresses. A CNAME chain
   is flattened: the new records are owned by the name asked. The A lookup can run alongside AAAA (RFC 6147 5.1.8), and
   the result is kept in the isolate's memory. Needs a NAT64 gateway on the client's network.
-  Also with `?dns64`: `AAAA ipv4only.arpa` is answered locally with the two well-known addresses inside the prefix, which is
-  how clients discover it (RFC 7050); and a PTR for an address inside the prefix, which the upstream cannot answer, gets a
+  In DNS64 mode the Worker serves the [RFC 8880 discovery zone](https://www.rfc-editor.org/rfc/rfc8880#section-7.1) locally. For `ipv4only.arpa` it returns the two fixed IPv4 addresses or synthesizes the two IPv6 addresses using the configured prefix. It forwards DS at the apex, returns NODATA for other types and NXDOMAIN below the apex. Ordinary forwarding mode is unchanged.
+  A PTR for an address inside the prefix gets a
   CNAME to the reverse name of the embedded IPv4 address followed by that name's PTR records (RFC 6147 5.3.1).
-- **Resolver information** (RFC 9606): `RESINFO` for this gateway's host name answers locally with `exterr=3,15,19,23`
+- **Resolver information** (RFC 9606): `RESINFO` for this gateway's host name answers locally with `exterr=3,13,15,19,23`
   (the Extended DNS Errors it produces). Clients that found the gateway through DDR can ask for it.
 - **DNS Cookies** (RFC 7873): set the secret with `bunx wrangler secret put COOKIE_SECRET`
   (for example from `openssl rand -hex 32`) and redeploy. A query with a Cookie option then gets the client cookie back with
@@ -109,13 +109,14 @@ Run `bun run bench` after `bun run build-lists` to measure `route()` locally wit
 - An HTTPS response waits at most `ECH_WAIT_MS` (8 ms) for optional ECH work after the upstream answer arrives. On timeout the original answer goes to the client, the Worker skips that cache write, and the A and key lookups can finish in the background.
 - Concurrent misses in one isolate share the Cache API read and upstream lookup. After 50 ms, one waiter takes over a stalled lookup. Subsequent waiters back off and share that replacement. Only the current owner can initiate cache writes. Each client gets its own DNS ID, case and EDNS options.
 - Serve-stale: an expired answer (up to 6 h past its TTL) is returned at once with TTL 30 and renewed in the background.
-- The Cache API lookup and upstream call run in parallel. On DNS SERVFAIL, the Worker allows up to 15 ms for an outstanding cache hit.
+- The isolate keeps up to 512 fresh NXDOMAIN entries across query types ([RFC 2308 §5](https://www.rfc-editor.org/rfc/rfc2308#section-5)). A direct denial with an SOA can answer a different type for the same name. [RFC 8020](https://www.rfc-editor.org/rfc/rfc8020#section-2) reuse for descendants requires AD requested and returned by the trusted resolver. Entries are scoped to the same host, subnet and AD setting. DO, CD and explicit wire ECS use the regular lookup. The negative index uses the original negative TTL without the normal cache floor or stale interval.
+- The Worker starts its Cache API read first, then immediately starts the upstream request in the same turn. On DNS SERVFAIL, the Worker allows up to 15 ms for an outstanding cache hit. After a transport failure it allows up to 50 ms. Cached failures carry [EDE 13](https://www.rfc-editor.org/rfc/rfc8914#section-4.14) for EDNS clients, alongside EDE 23 for a network error.
 - For an explicit IPv4 ECS /0, the two identical queries race for the first NOERROR or NXDOMAIN reply. Otherwise the subnet answer has priority, and the fallback stops retrying once the subnet succeeds.
 - The isolate remembers up to 2,048 name decisions, shared across record types and cleared when the rules change. Each answer still goes through the rebinding and CNAME checks.
-- Preferred upstream queries wait half the recent average latency, bounded to 3–8 ms. A speculative fallback without a subnet waits 50 ms. If the query is still pending,
+- Preferred upstream queries wait half the recent average latency, bounded to 3–8 ms. Once started, a pending privacy fallback waits 50 ms before its own hedge. If the query is still pending,
   it sends a second request to `UPSTREAM_BACKUP` if set, or to `UPSTREAM` again, usually on the same connection.
   A failed transport triggers the retry immediately. If a DNS SERVFAIL arrives while another attempt is running, the Worker allows the peer up to `SERVFAIL_HEDGE_WAIT_MS` (12 ms) to return NOERROR or NXDOMAIN. This does not start a third attempt.
-- These speed-ups cost the upstream extra queries (a memory miss normally asks it, a slow query is sent twice, and with ECS on every query is sent twice): see "Trade-offs" in `FEATURES.md`.
+- Slow queries can issue a hedge and a privacy fallback. See “Trade-offs” in `FEATURES.md` for the limits.
 - `Server-Timing` on `/resolve` and `/dns-query` reports how long it took to prepare the DNS answer (`first`), including any DNS64 or DDR lookups needed for it.
 
 Build and deploy: `.github/workflows/rebuild.yml` runs `bun run build-lists` and `wrangler deploy` on every push to

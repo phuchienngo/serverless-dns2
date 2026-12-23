@@ -11,12 +11,15 @@ import {
   lookupLocal,
   lookupShared,
   lookupScoped,
+  startRead,
   store,
   type Hit,
 } from './cache.js';
-import {SERVFAIL_CACHE_WAIT_MS} from './config.js';
+import {rememberDenial, lookupDenial} from './negative.js';
+import {SERVFAIL_CACHE_WAIT_MS, SHARED_WAIT_MS} from './config.js';
 import {blockReason, nxdomain, screen} from './blocking.js';
 import {
+  EDE_CACHED_ERROR,
   EDE_NETWORK_ERROR,
   EDE_STALE_ANSWER,
   EDE_STALE_NXDOMAIN,
@@ -198,6 +201,10 @@ function shape(
     return stripOpt(body);
   }
   const added: number[][] = [];
+  if (result.hit && rcodeOf(body) === RCODE_SERVFAIL) {
+    // RFC 8914 §4.14. Preserve EDE 23 as well for a cached network error.
+    added.push(edeOption(EDE_CACHED_ERROR, ''));
+  }
   if (result.stale) {
     const code =
       rcodeOf(body) === RCODE_NXDOMAIN ? EDE_STALE_NXDOMAIN : EDE_STALE_ANSWER;
@@ -324,6 +331,7 @@ function fetchFresh(
         ) {
           group = cacheKey(options.host, q, null);
         }
+        rememberDenial(q, options.host, ecs, result);
         store(cache, key, result, waitUntil, group, ecs);
       }
       return result;
@@ -368,8 +376,18 @@ function answer(
     return local.result;
   }
 
+  const denied = lookupDenial(q, options.host, ecs);
+  if (denied) {
+    if (options.debug) options.debug.cache = 'negative';
+    return denied;
+  }
+
   // Race the Cache API against upstream. coalesce keeps its owner's task
   // alive through the cache write even when a shared hit wins.
+  const read =
+    options.cache && !currentLookup(key)
+      ? startRead(options.cache, key)
+      : undefined;
   const fetching = fetchFresh(key, q, ecs, options, group);
   if (!options.cache) return fetching;
   const shared = lookupShared(
@@ -377,7 +395,8 @@ function answer(
     key,
     q,
     currentLookup(key),
-    options.waitUntil
+    options.waitUntil,
+    read
   ).catch(() => null);
   const chosen = firstAnswer(shared, fetching);
   const debug = options.debug;
@@ -400,9 +419,14 @@ export async function firstAnswer(
 ): Promise<Result> {
   const first = await Promise.race([
     shared.then(hit => hit?.result ?? null),
-    fetching.catch(() => null),
+    fetching.catch(() => undefined),
   ]);
-  if (!first) return (await shared)?.result ?? fetching;
+  if (first === null) return fetching; // A cache miss.
+  if (first === undefined) {
+    // A transport failure can still be rescued by a delayed cache hit.
+    // Bound the wait even if the cache backend never settles.
+    return (await waitAtMost(shared, SHARED_WAIT_MS, null))?.result ?? fetching;
+  }
   if (rcodeOf(first.body) !== RCODE_SERVFAIL) return first;
   // A DNS failure is still a fulfilled upstream Promise. Do not make a
   // slow cache backend turn a quick SERVFAIL into an unbounded wait.
