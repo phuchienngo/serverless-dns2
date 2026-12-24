@@ -113,7 +113,7 @@ Run `bun run bench` after `bun run build-lists` to measure `route()` locally wit
 - The Worker starts its Cache API read first, then immediately starts the upstream request in the same turn. On DNS SERVFAIL, the Worker allows up to 15 ms for an outstanding cache hit. After a transport failure it allows up to 50 ms. Cached failures carry [EDE 13](https://www.rfc-editor.org/rfc/rfc8914#section-4.14) for EDNS clients, alongside EDE 23 for a network error.
 - For an explicit IPv4 ECS /0, the two identical queries race for the first NOERROR or NXDOMAIN reply. Otherwise the subnet answer has priority, and the fallback stops retrying once the subnet succeeds.
 - The isolate remembers up to 2,048 name decisions, shared across record types and cleared when the rules change. Each answer still goes through the rebinding and CNAME checks.
-- Preferred upstream queries wait half the recent average latency, bounded to 3–8 ms. Once started, a pending privacy fallback waits 50 ms before its own hedge. If the query is still pending,
+- Preferred upstream queries wait half the recent average latency, bounded to 1–2 ms. Once started, a pending privacy fallback waits 50 ms before its own hedge. If the query is still pending,
   it sends a second request to `UPSTREAM_BACKUP` if set, or to `UPSTREAM` again, usually on the same connection.
   A failed transport triggers the retry immediately. If a DNS SERVFAIL arrives while another attempt is running, the Worker allows the peer up to `SERVFAIL_HEDGE_WAIT_MS` (12 ms) to return NOERROR or NXDOMAIN. This does not start a third attempt.
 - Slow queries can issue a hedge and a privacy fallback. See “Trade-offs” in `FEATURES.md` for the limits.

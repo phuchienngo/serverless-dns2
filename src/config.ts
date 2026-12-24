@@ -45,8 +45,8 @@ export const STALE_TTL = 30;
  * the open connection: no new handshake, but it only helps against a slow
  * request, not a slow connection.
  */
-export const HEDGE_MIN_MS = 3;
-export const HEDGE_MAX_MS = 8;
+export const HEDGE_MIN_MS = 1;
+export const HEDGE_MAX_MS = 2;
 /** Avoid competing with the preferred query on the usual fast response. */
 export const FALLBACK_START_MS = 12;
 export const FALLBACK_HEDGE_MS = 50;
